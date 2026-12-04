@@ -225,6 +225,36 @@ CREATE TABLE IF NOT EXISTS operator_corrections (
     actor TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- R15 bounded agent: every run and its full trajectory are
+-- persisted, so a replay shows exactly what the agent saw, did
+-- and was refused — and the trajectory survives a restart.
+CREATE TABLE IF NOT EXISTS agent_runs (
+    run_id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    adapter TEXT NOT NULL DEFAULT 'rules',
+    adapter_fallback INTEGER NOT NULL DEFAULT 0,
+    autonomy_level TEXT NOT NULL DEFAULT 'L1',
+    status TEXT NOT NULL DEFAULT 'done',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS agent_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    tool TEXT NOT NULL DEFAULT '',
+    arguments_json TEXT NOT NULL DEFAULT '{}',
+    result_summary TEXT NOT NULL DEFAULT '',
+    reasoning_summary TEXT NOT NULL DEFAULT '',
+    guardrails_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms REAL NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok'
+);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_incident ON agent_runs (incident_id);
+CREATE INDEX IF NOT EXISTS idx_agent_steps_run ON agent_steps (run_id, step);
 """
 
 
@@ -234,11 +264,18 @@ class SqliteStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False: FastAPI runs sync endpoints in a
         # worker thread pool, so the connection is used from threads
-        # other than the one that created it. The store is only ever
-        # used by one request at a time in this deployment (single
-        # uvicorn worker, no concurrent writers).
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        # other than the one that created it.
+        # WAL mode + busy_timeout (R17): two API instances and the
+        # worker share ONE database file behind the load balancer.
+        # WAL lets readers and writers proceed together instead of
+        # "database is locked"; busy_timeout makes a writer wait
+        # 30 s for the lock rather than failing at once.
+        self._conn = sqlite3.connect(
+            str(self.db_path), check_same_thread=False, timeout=30.0
+        )
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA busy_timeout=30000;")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
@@ -1236,4 +1273,121 @@ class SqliteStore:
             "reason": row["reason"],
             "actor": row["actor"],
             "created_at": row["created_at"],
+        }
+
+    # --------------------------------------------------- R15 agent runs
+
+    def save_agent_run(self, run: dict) -> None:
+        """Upsert one agent run with its full trajectory (steps are
+        replaced wholesale, so a re-save stays idempotent)."""
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO agent_runs
+                   (run_id, incident_id, scenario_id, adapter,
+                    adapter_fallback, autonomy_level, status, detail,
+                    created_at, finished_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(run_id) DO UPDATE SET
+                     status = excluded.status,
+                     detail = excluded.detail,
+                     adapter_fallback = excluded.adapter_fallback,
+                     finished_at = excluded.finished_at""",
+                (
+                    run["run_id"],
+                    run["incident_id"],
+                    run.get("scenario_id", ""),
+                    run.get("adapter", "rules"),
+                    1 if run.get("adapter_fallback") else 0,
+                    run.get("autonomy_level", "L1"),
+                    run.get("status", "done"),
+                    run.get("detail", ""),
+                    run.get("created_at", ""),
+                    run.get("finished_at", ""),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM agent_steps WHERE run_id = ?", (run["run_id"],)
+            )
+            self._conn.executemany(
+                """INSERT INTO agent_steps
+                   (run_id, step, tool, arguments_json, result_summary,
+                    reasoning_summary, guardrails_json, duration_ms,
+                    tokens, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        run["run_id"],
+                        step["step"],
+                        step.get("tool", ""),
+                        json.dumps(step.get("arguments") or {}),
+                        step.get("result_summary", ""),
+                        step.get("reasoning_summary", ""),
+                        json.dumps(step.get("guardrail_decisions") or []),
+                        float(step.get("duration_ms", 0)),
+                        int(step.get("tokens", 0)),
+                        step.get("status", "ok"),
+                    )
+                    for step in run.get("steps", [])
+                ],
+            )
+
+    def get_agent_run(self, run_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        run = self._agent_run_row(row)
+        run["steps"] = [
+            self._agent_step_row(step)
+            for step in self._conn.execute(
+                "SELECT * FROM agent_steps WHERE run_id = ? ORDER BY step ASC",
+                (run_id,),
+            ).fetchall()
+        ]
+        return run
+
+    def list_agent_runs(
+        self, incident_id: str | None = None, limit: int = 100
+    ) -> list[dict]:
+        if incident_id:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_runs WHERE incident_id = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (incident_id, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [self._agent_run_row(row) for row in rows]
+
+    @staticmethod
+    def _agent_run_row(row: sqlite3.Row) -> dict:
+        return {
+            "run_id": row["run_id"],
+            "incident_id": row["incident_id"],
+            "scenario_id": row["scenario_id"],
+            "adapter": row["adapter"],
+            "adapter_fallback": bool(row["adapter_fallback"]),
+            "autonomy_level": row["autonomy_level"],
+            "status": row["status"],
+            "detail": row["detail"],
+            "created_at": row["created_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    @staticmethod
+    def _agent_step_row(row: sqlite3.Row) -> dict:
+        return {
+            "step": row["step"],
+            "tool": row["tool"],
+            "arguments": json.loads(row["arguments_json"] or "{}"),
+            "result_summary": row["result_summary"],
+            "reasoning_summary": row["reasoning_summary"],
+            "guardrail_decisions": json.loads(row["guardrails_json"] or "[]"),
+            "duration_ms": row["duration_ms"],
+            "tokens": row["tokens"],
+            "status": row["status"],
         }

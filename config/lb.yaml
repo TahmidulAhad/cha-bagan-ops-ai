@@ -1,0 +1,18 @@
+# R17 load-balancer configuration. Two API instances (8001/8002)
+# sit behind the balancer on 8080. On a machine with Docker the
+# real nginx template (config/nginx.conf) runs unchanged against
+# the same ports; in this VM the stdlib stand-in
+# (app/adapters/load_balancer.py) implements the same contract:
+# round-robin, passive health checks (max_fails / fail_timeout),
+# retry on the next healthy upstream (proxy_next_upstream).
+#
+# mode: "nginx" | "stand-in" — record honestly which one is running.
+lb:
+  mode: "stand-in"
+  listen: 8080
+  health_check_seconds: 5
+  max_fails: 2
+  fail_timeout_seconds: 10
+  upstreams:
+    - "127.0.0.1:8001"
+    - "127.0.0.1:8002"

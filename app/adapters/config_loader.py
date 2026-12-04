@@ -11,12 +11,19 @@ from pathlib import Path
 import yaml
 
 from ..core.config import (
+    AgentApprovals,
+    AgentBudgets,
+    AgentConfig,
     AlertRule,
     AlertsConfig,
+    AutonomyConfig,
     ExclusionConfig,
     LadderLevel,
+    LbConfig,
     OwnSloConfig,
     PlatformConfig,
+    ReasoningConfig,
+    ReasoningLlmConfig,
     RemediationConfig,
     SafetyConfig,
     SelfHealController,
@@ -31,6 +38,14 @@ from ..core.config import (
 
 class ConfigError(ValueError):
     """Raised when config.yaml is missing a value or has a bad one."""
+
+
+def _lb_upstream(value) -> str:
+    """One lb upstream as "host:port" — config.yaml writes them as
+    {host, port} mappings, config/lb.yaml as plain strings."""
+    if isinstance(value, dict):
+        return f"{value.get('host', '127.0.0.1')}:{value.get('port', 8001)}"
+    return str(value)
 
 
 def load_config(path: str | Path) -> PlatformConfig:
@@ -223,6 +238,104 @@ def load_config(path: str | Path) -> PlatformConfig:
         ),
     )
 
+    # R15/R16: the bounded agent (Section 20 + agent.example.yaml).
+    # Budgets and autonomy are enforced by code, never by a prompt.
+    agent_raw = raw.get("agent", {}) or {}
+    reasoning_raw = agent_raw.get("reasoning", {}) or {}
+    llm_raw = reasoning_raw.get("llm", {}) or {}
+    reasoning = ReasoningConfig(
+        adapter=str(reasoning_raw.get("adapter", "rules")),
+        llm=ReasoningLlmConfig(
+            provider=str(llm_raw.get("provider", "gemini")),
+            model=str(llm_raw.get("model", "gemini-2.5-flash")),
+            endpoint=str(
+                llm_raw.get(
+                    "endpoint",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                )
+            ),
+            timeout_seconds=int(llm_raw.get("timeout_seconds", 30)),
+        ),
+    )
+    if reasoning.adapter not in ("rules", "llm", "fault"):
+        raise ConfigError(
+            "config.yaml: agent.reasoning.adapter must be 'rules', "
+            f"'llm' or 'fault', got {reasoning.adapter!r}"
+        )
+    autonomy_raw = agent_raw.get("autonomy", {}) or {}
+    per_action = {
+        str(k): str(v)
+        for k, v in (autonomy_raw.get("per_action", {}) or {}).items()
+    }
+    autonomy = AutonomyConfig(
+        default=str(autonomy_raw.get("default", "L1")),
+        per_action=per_action,
+        kill_switch=bool(autonomy_raw.get("kill_switch", False)),
+    )
+    if autonomy.default not in ("L0", "L1", "L2", "L3"):
+        raise ConfigError(
+            "config.yaml: agent.autonomy.default must be L0–L3, got "
+            f"{autonomy.default!r}"
+        )
+    budgets_raw = agent_raw.get("budgets", {}) or {}
+    budgets = AgentBudgets(
+        max_agent_steps=int(budgets_raw.get("max_agent_steps", 12)),
+        max_tool_calls=int(budgets_raw.get("max_tool_calls", 30)),
+        max_tokens=int(budgets_raw.get("max_tokens", 60000)),
+        max_wall_clock_seconds=int(
+            budgets_raw.get("max_wall_clock_seconds", 300)
+        ),
+        max_identical_plans=int(budgets_raw.get("max_identical_plans", 2)),
+        max_actions_per_hour=int(budgets_raw.get("max_actions_per_hour", 3)),
+    )
+    approvals_raw = agent_raw.get("approvals", {}) or {}
+    approvals = AgentApprovals(
+        timeout_minutes=int(approvals_raw.get("timeout_minutes", 10)),
+        on_timeout=str(approvals_raw.get("on_timeout", "escalate")),
+    )
+    if approvals.on_timeout != "escalate":
+        raise ConfigError(
+            "config.yaml: agent.approvals.on_timeout must be "
+            "'escalate' — an approval timeout never auto-approves"
+        )
+    agent = AgentConfig(
+        reasoning=reasoning,
+        autonomy=autonomy,
+        budgets=budgets,
+        approvals=approvals,
+    )
+
+    # R17: the load balancer in front of the API instances. The
+    # mode must be "nginx" (real template) or "stand-in" (the
+    # stdlib reverse proxy) — it is reported honestly, never
+    # presented as the other one.
+    lb_raw = raw.get("lb", {}) or {}
+    lb_mode = str(lb_raw.get("mode", "stand-in"))
+    if lb_mode not in ("nginx", "stand-in"):
+        raise ConfigError(
+            "config.yaml: lb.mode must be 'nginx' or 'stand-in', got "
+            f"{lb_mode!r}"
+        )
+    lb = LbConfig(
+        mode=lb_mode,
+        listen=int(lb_raw.get("listen", lb_raw.get("listen_port", 8080))),
+        health_check_seconds=int(
+            lb_raw.get(
+                "health_check_seconds",
+                lb_raw.get("health_check_interval_seconds", 5),
+            )
+        ),
+        max_fails=int(lb_raw.get("max_fails", 2)),
+        fail_timeout_seconds=int(lb_raw.get("fail_timeout_seconds", 10)),
+        upstreams=tuple(
+            _lb_upstream(u)
+            for u in (
+                lb_raw.get("upstreams")
+                or ["127.0.0.1:8001", "127.0.0.1:8002"]
+            )
+        ),
+    )
+
     return PlatformConfig(
         slo=slo,
         exclusions=exclusions,
@@ -238,4 +351,6 @@ def load_config(path: str | Path) -> PlatformConfig:
         verify=verify,
         own_slo=own_slo,
         alerts=alerts,
+        agent=agent,
+        lb=lb,
     )

@@ -192,3 +192,102 @@ class TraceQuery(Protocol):
 
     def query_traces(self, query: str, scenario_id: str) -> dict:
         ...
+
+
+class ChangeEvent(Protocol):
+    """Change events from all four sources (R10): Git, GitOps,
+    Kubernetes audit, feature flags. The core ranks them by
+    mechanism, never by recency."""
+
+    def list_changes(self, scenario_id: str) -> dict:
+        """All change events for the scenario + the list of
+        sources searched (even the ones that came back empty)."""
+        ...
+
+    def get_revision(self, revision: str) -> dict | None:
+        """One revision by sha/id, or None — never substitute a
+        valid identifier for an unknown one."""
+        ...
+
+
+class Remediation(Protocol):
+    """Remediation through Git as a Saga (R11) and the simulated
+    cluster (Section 19). A revert is a PR object with a diff —
+    never a direct cluster write."""
+
+    def open_revert_pr(self, incident_id: str, target: str, field: str, to_value: str, idempotency_key: str) -> dict:
+        ...
+
+    def apply_simulated_action(self, incident_id: str, action: str, target: str, idempotency_key: str) -> dict:
+        ...
+
+
+class Reasoning(Protocol):
+    """The Reasoning port (Section 19). Three adapters ship:
+    an LLM adapter, a deterministic rules adapter and a fault
+    adapter that replays fixtures/agentic/llm-faults.json.
+    The adapter proposes the agent's next tool call; the
+    guardrails (app.core.guardrails) validate it before it
+    becomes a tool call."""
+
+    adapter_name: str
+
+    def propose(self, step_context: dict) -> dict:
+        """The next tool call for this step: {"tool",
+        "arguments", "reasoning_summary", "tokens", "raw"}.
+        "raw" is model text (LLM/fault adapters); the rules
+        adapter returns no raw text. {"tool": "done"} ends the
+        run; {"error": "model_unavailable"} means the model is
+        down and the loop falls back to rules."""
+        ...
+
+
+class Notification(Protocol):
+    """Notify a human (approval requests, escalations, pages).
+    Notifications carry the kind only — never incident content
+    in a title (the same privacy rule as the platform's own
+    alerts)."""
+
+    def notify(self, kind: str, incident_id: str, detail: str) -> dict:
+        ...
+
+
+class AuditStore(Protocol):
+    """The audit trail (R5–R6, Section 9): every decision,
+    execution, replay and refusal, append-only."""
+
+    def record_event(self, entity_id: str, event_type: str, actor: str = "", note: str = "", data: dict | None = None) -> int:
+        ...
+
+    def list_history(self, entity_id: str) -> list[dict]:
+        ...
+
+
+class Clock(Protocol):
+    """Time, as a port, so the core's budgets and timeouts are
+    testable without sleeping."""
+
+    def now_iso(self) -> str:
+        ...
+
+    def monotonic(self) -> float:
+        ...
+
+
+class IncidentCommand(Protocol):
+    """The driving port (Section 19): the API and UI drive the
+    incident lifecycle through this port only — the state
+    machine changes only through tool results and human
+    decisions, never by a direct write from the agent."""
+
+    def run_chain(self, scenario_id: str, actor: str = "") -> dict:
+        ...
+
+    def run_agent(self, incident_id: str, actor: str = "") -> dict:
+        ...
+
+    def approve(self, incident_id: str, body: dict) -> dict:
+        ...
+
+    def close(self, incident_id: str, body: dict) -> dict:
+        ...
