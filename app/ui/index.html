@@ -199,6 +199,26 @@
       <tbody id="evJoinBody"></tbody>
     </table>
     <p class="note" id="evAssessment"></p>
+    <h2 style="margin-top:16px;">Attribute across sources · Remediate through Git · Verify cause vs symptom (R10–R12)</h2>
+    <div class="sub">Every 5xx/429 classified by response_flags × reporter; change events ranked from all four sources (Git, GitOps, K8s audit, feature flags) by mechanism — never by recency. The revert travels a Saga: safety chain → revert PR → approval + CI → sync confirmed → verify. Cause-removed and symptom-resolved are two separate checks with a hold period between them.</div>
+    <h2 style="margin-top:16px;">Ranked candidates (R10)</h2>
+    <div class="sub" id="candStatus">—</div>
+    <div class="sub" id="candDiscriminator" style="margin:6px 0;">—</div>
+    <table>
+      <thead><tr><th>Source</th><th>Change</th><th>Field</th><th>Value</th><th>Score</th><th>Status</th><th>Reason</th></tr></thead>
+      <tbody id="candBody"></tbody>
+    </table>
+    <p class="note" id="candSources"></p>
+    <h2 style="margin-top:16px;">Revert Saga (R11) + two-part verification (R12)</h2>
+    <p>
+      <button onclick="createAdvIncident()" style="background:var(--blue);color:#0f172a;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:700;">Create advanced incident</button>
+      <button onclick="openRevertPR()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Open revert PR</button>
+      <button onclick="approveSaga()" style="background:var(--green);color:#0f172a;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:700;">Approve PR</button>
+      <button onclick="advanceSaga(true)" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Advance (sync confirmed)</button>
+      <span class="sub" id="advIncidentId">—</span>
+    </p>
+    <div id="sagaBox"><div class="sub">No saga yet — create the incident, then open the revert PR.</div></div>
+    <div id="verifyBox" style="margin-top:10px;"></div>
   </div>
 </main>
 <script>
@@ -439,9 +459,95 @@ async function renderAdvanced() {
       "<td>" + j.joined_count + "</td><td>" + (j.gaps || []).map(g => g.kind + ": " + g.missing).join(" · ") + "</td></tr>"
     ).join("");
     $("evAssessment").textContent = bundle.assessment + (bundle.orphan_client_spans && bundle.orphan_client_spans.length ? " Orphan CLIENT spans kept as evidence: " + bundle.orphan_client_spans.length + "." : "");
+    await renderR10R12();
   } catch (e) {
     $("err").textContent = "Part II: " + e.message;
   }
+}
+
+// ------------------------------------------- Part II (R10–R12)
+let advIncidentId = null;
+
+async function renderR10R12() {
+  try {
+    const data = await fetch("/attribution/candidates?scenario=" + currentAdv).then(r => { if (!r.ok) throw new Error("candidates " + r.status); return r.json(); });
+    const top = data.top_candidate;
+    $("candStatus").innerHTML = '<span class="badge ' + (data.status === "ATTRIBUTED" ? "page" : "nofire") + '">' + data.status + "</span>" +
+      (data.mechanism ? ' <span class="sub">' + data.mechanism + (data.strength ? " · " + data.strength : "") + "</span>" : "") +
+      (top ? ' <span class="sub">Top: ' + esc(top.id) + " (" + esc(top.source) + ") " + top.total + "</span>" : "") +
+      (data.dependency ? ' <span class="sub">Dependency: ' + esc(data.dependency.object_name) + " " + esc(data.dependency.field) + " " + esc(data.dependency.new_value) + "</span>" : "");
+    $("candDiscriminator").textContent = data.discriminator || data.reason || "—";
+    $("candBody").innerHTML = (data.candidates || []).map(c =>
+      "<tr><td>" + esc(c.source) + "</td><td>" + esc(c.id) + "<br><span class='sub'>" + esc(c.author || "") + (c.merged_by && c.merged_by !== c.author ? " · merged by " + esc(c.merged_by) : "") + " · " + esc(c.at || "") + "</span></td>" +
+      "<td>" + esc(c.object) + "<br>" + esc(c.field) + "</td>" +
+      "<td>" + esc(c.previous) + " → " + esc(c.current) + "</td>" +
+      "<td class='num'>" + c.total + (c.scores && c.scores.mechanism !== undefined ? " <span class='sub'>(m" + c.scores.mechanism + "·t" + c.scores.target + "·τ" + c.scores.temporal + "·c" + (c.scores.corroboration || 0) + ")</span>" : "") + "</td>" +
+      "<td><span class='badge " + (c.status === "ranked" ? "page" : c.status === "mitigation" ? "fire" : "nofire") + "'>" + esc(c.status) + "</span></td>" +
+      "<td>" + esc(c.ruled_out_reason || (c.message || "")) + "</td></tr>"
+    ).join("") || "<tr><td colspan='7'>No candidates.</td></tr>";
+    $("candSources").textContent = "Sources searched: " + (data.sources_searched || []).map(s => s.source + " (" + s.events + " events, " + s.candidates + " candidates)").join(" · ") +
+      ((data.exonerations || []).length ? " Exonerated: " + data.exonerations.map(x => x.what + " — " + x.reason).join(" · ") : "") +
+      ((data.metric_gaps || []).length ? " Metric gaps: " + data.metric_gaps.map(g => g.missing).join(" · ") : "");
+    await renderSagaBox();
+  } catch (e) {
+    $("candStatus").textContent = "Could not load candidates: " + e.message;
+  }
+}
+
+async function renderSagaBox() {
+  if (!advIncidentId) { $("sagaBox").innerHTML = '<div class="sub">No saga yet — create the incident, then open the revert PR.</div>'; $("verifyBox").innerHTML = ""; return; }
+  const r = await fetch("/incidents/" + advIncidentId + "/saga");
+  if (!r.ok) { $("sagaBox").innerHTML = '<div class="sub">No saga yet — open the revert PR.</div>'; $("verifyBox").innerHTML = ""; return; }
+  const run = await r.json();
+  $("sagaBox").innerHTML =
+    '<p><span class="badge ' + (run.status === "done" ? "nopage" : run.status === "compensated" || run.status === "failed" ? "page" : "fire") + '">' + esc(run.status) + "</span>" +
+    (run.pr ? ' <span class="sub">PR ' + esc(run.pr.id) + " — " + esc(run.pr.status) + (run.pr.approved_by ? " · approved by " + esc(run.pr.approved_by) : "") + (run.pr.merge_revision ? " · merged as " + esc(run.pr.merge_revision) : "") + "</span>" : "") +
+    (run.already_applied ? ' <span class="sub">Already applied: ' + esc(run.already_applied_detail) + "</span>" : "") + "</p>" +
+    (run.pr ? '<p class="note">Diff: ' + esc(run.pr.diff.object) + " " + esc(run.pr.diff.field) + " " + esc(run.pr.diff.from_value) + " → " + esc(run.pr.diff.to_value) + (run.pr.diff.preserves.length ? " · preserves " + run.pr.diff.preserves.map(p => esc(p.id + " " + p.field + "=" + p.value)).join(", ") : "") + "</p>" : "") +
+    (run.self_heal_prediction ? '<p class="note"><strong>Self-heal prediction:</strong> ' + esc(run.self_heal_prediction.prediction) + "</p>" : "") +
+    (run.escalated ? '<p class="note"><strong>Escalated:</strong> ' + esc(run.escalation_reason) + "</p>" : "") +
+    '<table><thead><tr><th>Step</th><th>Status</th><th>Detail</th><th>Compensation</th></tr></thead><tbody>' +
+    run.steps.map(s =>
+      "<tr><td>" + esc(s.name) + "</td><td>" + esc(s.status) + (s.compensated ? " (compensated)" : "") + "</td><td>" + esc(s.detail || "") + "</td><td>" + esc(s.compensation || "—") + "</td></tr>"
+    ).join("") + "</tbody></table>" +
+    (run.compensations.length ? '<p class="note">Compensations applied (reverse order): ' + run.compensations.map(c => esc(c.step + ": " + c.compensation)).join(" · ") + "</p>" : "");
+  const v = await fetch("/incidents/" + advIncidentId + "/verification");
+  if (!v.ok) { $("verifyBox").innerHTML = ""; return; }
+  const ver = await v.json();
+  $("verifyBox").innerHTML =
+    '<h2 style="margin:10px 0;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Two-part verification — ' + esc(ver.status) + (ver.close_allowed ? " · closure allowed" : " · closure NOT allowed") + '</h2>' +
+    "<table><tbody>" +
+    "<tr><td>Cause removed</td><td>" + (ver.cause_removed.removed ? "YES" : "NO") + " — " + esc(ver.cause_removed.detail) + "</td></tr>" +
+    "<tr><td>Symptom resolved</td><td>" + (ver.symptom_resolved.resolved ? "YES" : ver.symptom_resolved.pending ? "PENDING — hold until " + esc(ver.symptom_resolved.hold_until) : "NO") + " — " + esc(ver.symptom_resolved.detail) + "</td></tr>" +
+    (ver.held_steps.length ? "<tr><td>Held step</td><td>" + ver.held_steps.map(h => esc(h.action + " on " + h.target + " — " + h.reason)).join(" · ") + "</td></tr>" : "") +
+    "</tbody></table>";
+}
+
+async function createAdvIncident() {
+  const r = await fetch("/incidents", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: currentAdv, actor: "demo-operator" }) });
+  if (!r.ok) { $("err").textContent = "Create incident failed: " + r.status; return; }
+  const inc = await r.json();
+  advIncidentId = inc.id;
+  $("advIncidentId").textContent = inc.id + " · " + inc.status + " · " + inc.severity;
+  await renderR10R12();
+}
+
+async function openRevertPR() {
+  if (!advIncidentId) { await createAdvIncident(); if (!advIncidentId) return; }
+  await fetch("/incidents/" + advIncidentId + "/revert-pr", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo" }) });
+  await renderR10R12();
+}
+
+async function approveSaga() {
+  if (!advIncidentId) return;
+  await fetch("/incidents/" + advIncidentId + "/saga", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "approve", approver: "sre-demo", actor: "sre-demo" }) });
+  await renderR10R12();
+}
+
+async function advanceSaga(syncConfirmed) {
+  if (!advIncidentId) return;
+  await fetch("/incidents/" + advIncidentId + "/saga", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "advance", actor: "sre-demo", simulate: { sync_confirmed: syncConfirmed } }) });
+  await renderR10R12();
 }
 
 async function ingestAdvanced() {

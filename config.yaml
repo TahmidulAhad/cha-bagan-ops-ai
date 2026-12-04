@@ -165,3 +165,12 @@ slo72:
   low_traffic_min_requests: 100    # below this in a window: guard, no page
   merchant_recent_window_minutes: 120  # per-merchant "recent" window
 
+verify:
+  # R12 Verify: cause-removed and symptom-resolved are two separate
+  # checks. After the cause is removed, the platform waits
+  # `hold_minutes` and observes the indicator before judging the
+  # symptom — a metastable retry storm (scenario M) keeps the
+  # symptom alive after the cause is gone, and the hold period is
+  # what tells the two apart instead of looping the revert.
+  hold_minutes: 15
+

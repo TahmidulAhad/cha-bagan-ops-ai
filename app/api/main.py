@@ -1,4 +1,4 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 4: Part II / R7+R8+R9).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 5: Part II / R10+R11+R12).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
 calls the pure core for SLI, burn-rate, attribution, blast radius,
@@ -32,6 +32,18 @@ GET  /incidents                 list incidents (?status, ?severity,
                                 ?scenario)
 GET  /incidents/{id}            indicator, attribution, evidence,
                                 blast radius, plan, history
+GET  /attribution/candidates?scenario=I  R10 ranked candidates +
+                                discriminator (advanced scenarios
+                                I–Q and variants)
+POST /incidents/{id}/revert-pr  open the field-level revert PR
+                                (starts the R11 saga)
+POST /incidents/{id}/saga       drive the saga: start | approve |
+                                advance (with optional `simulate`
+                                controls for the GitOps controller)
+GET  /incidents/{id}/saga       the saga run: steps, PR,
+                                compensations, prediction
+GET  /incidents/{id}/verification  R12 two-part verification:
+                                cause-removed / symptom-resolved
 POST /incidents/{id}/attribution confirm a cause, or decline + review
 PATCH /incidents/{id}           change severity (with reason), or move
                                 back to review
@@ -94,6 +106,7 @@ from ..core import (
     run_query,
 )
 from ..core import compute_sli
+from ..core.attribute2 import Candidate, attribute_advanced
 from ..core.evidence import QueryError
 from ..core.execute import (
     STATUS_EXECUTED,
@@ -114,16 +127,32 @@ from ..core.incident import (
     EVENT_PLAN_PROPOSED,
     EVENT_RECOVERY_VERIFIED,
     EVENT_SEVERITY_CHANGED,
+    STATUS_ATTRIBUTED,
     STATUS_AWAITING_APPROVAL,
+    STATUS_DETECTED,
+    STATUS_ESCALATED,
     STATUS_EXECUTING,
     STATUS_NEEDS_REVIEW,
     STATUS_PLANNING,
     STATUS_RESOLVED,
     STATUS_VERIFYING,
+    TRANSITIONS,
     closure_allowed,
     transition,
     verify_recovery,
 )
+from ..core.saga import (
+    SAGA_AWAITING_APPROVAL,
+    SAGA_AWAITING_SYNC,
+    SAGA_AWAITING_VERIFICATION,
+    SAGA_COMPENSATED,
+    SAGA_DONE,
+    SAGA_FAILED,
+    SAGA_SYNC_PENDING,
+    SagaRun,
+    run_saga,
+)
+from ..core.verify2 import verify_incident as verify_incident_advanced
 from ..core.remediate import (
     ACTION_AUTO,
     ACTION_HELD,
@@ -134,7 +163,7 @@ from ..core.remediate import (
     post_attempt_indicator,
 )
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 ACTOR_AUTO = "auto-agent"
 APPROVER_ROLE = "on-call (sre-demo)"
 
@@ -170,11 +199,23 @@ def create_app(
     # ------------------------------------------- Part II (R7–R9) helpers
 
     def _advanced_data(scenario_id: str) -> dict:
-        """One advanced fixture (I–Q), or 404."""
+        """One advanced fixture (I–Q) or variant, or 404."""
         try:
             return advanced.load_advanced(scenario_id)
+        except FixtureError:
+            pass
+        try:
+            raw = advanced.load_variant(f"{scenario_id}.json")
         except FixtureError as exc:
             raise _err(404, "NOT_FOUND", str(exc)) from exc
+        return AdvancedFixtureLoader._normalise(
+            scenario_id,
+            {
+                "title": str(raw.get("title", scenario_id)),
+                "file": f"variants/{scenario_id}.json",
+            },
+            raw,
+        )
 
     def _ensure_telemetry(scenario_id: str) -> dict:
         """Ingest an advanced scenario through the Collector
@@ -251,6 +292,8 @@ def create_app(
             },
             "failed_verifications": incident["failed_verifications"],
             "previous_incident_id": incident["previous_incident_id"],
+            "saga": store.get_saga_run_for_incident(incident_id),
+            "verification": store.get_verification(incident_id),
             "created_at": incident["created_at"],
             "updated_at": incident["updated_at"],
             "timezone": {
@@ -731,6 +774,321 @@ def create_app(
             _move(incident_id, STATUS_VERIFYING)
         return _incident_view(incident_id)
 
+    # ------------------------------------------- Part II (R10–R12) helpers
+
+    def _candidate_from_dict(data: dict) -> Candidate:
+        return Candidate(
+            source=str(data.get("source", "")),
+            id=str(data.get("id", "")),
+            object=str(data.get("object", "")),
+            field=str(data.get("field", "") or ""),
+            previous=str(data.get("previous", "") or ""),
+            current=str(data.get("current", "") or ""),
+            author=str(data.get("author", "") or ""),
+            merged_by=str(data.get("merged_by", "") or ""),
+            signed=data.get("signed"),
+            at=str(data.get("at", "")),
+            message=str(data.get("message", "") or ""),
+            is_revert=bool(data.get("is_revert")),
+            is_emergency=bool(data.get("is_emergency")),
+        )
+
+    def _saga_from_dict(data: dict) -> SagaRun:
+        from ..core.saga import RevertDiff, RevertPR, SagaStep
+        from ..core.verify2 import (
+            CauseCheck,
+            SymptomCheck,
+            Verification,
+        )
+
+        pr = None
+        if data.get("pr"):
+            p = data["pr"]
+            d = p["diff"]
+            pr = RevertPR(
+                id=p["id"],
+                title=p["title"],
+                diff=RevertDiff(
+                    object=d["object"],
+                    field=d["field"],
+                    from_value=d["from_value"],
+                    to_value=d["to_value"],
+                    target_sha=d["target_sha"],
+                    preserves=list(d.get("preserves", [])),
+                    conflicts=list(d.get("conflicts", [])),
+                ),
+                status=p.get("status", "open"),
+                approved_by=p.get("approved_by", ""),
+                merge_revision=p.get("merge_revision", ""),
+                ci_checks=list(p.get("ci_checks", [])),
+            )
+        verification = None
+        if data.get("verification"):
+            v = data["verification"]
+            c = v["cause_removed"]
+            s = v["symptom_resolved"]
+            verification = Verification(
+                scenario_id=v.get("scenario_id", ""),
+                revert_at=v.get("revert_at", ""),
+                hold_minutes=int(v.get("hold_minutes", 15)),
+                hold_until=v.get("hold_until", ""),
+                cause=CauseCheck(
+                    removed=bool(c.get("removed")),
+                    config_ok=bool(c.get("config_ok")),
+                    sync_ok=bool(c.get("sync_ok")),
+                    metric_ok=c.get("metric_ok"),
+                    evidence=list(c.get("evidence", [])),
+                    detail=c.get("detail", ""),
+                ),
+                symptom=SymptomCheck(
+                    resolved=bool(s.get("resolved")),
+                    pending=bool(s.get("pending")),
+                    error_rate=s.get("error_rate"),
+                    errors=int(s.get("errors", 0)),
+                    requests=int(s.get("requests", 0)),
+                    hold_until=s.get("hold_until", ""),
+                    detail=s.get("detail", ""),
+                ),
+                status=v.get("status", ""),
+                held_steps=list(v.get("held_steps", [])),
+                close_allowed=bool(v.get("close_allowed")),
+                detail=v.get("detail", ""),
+            )
+        return SagaRun(
+            id=data["id"],
+            incident_id=data["incident_id"],
+            scenario_id=data.get("scenario_id", ""),
+            object=data.get("object", ""),
+            field=data.get("field", ""),
+            status=data.get("status", "running"),
+            steps=[
+                SagaStep(
+                    name=s["name"],
+                    status=s.get("status", "pending"),
+                    detail=s.get("detail", ""),
+                    compensation=s.get("compensation", ""),
+                    compensated=bool(s.get("compensated")),
+                )
+                for s in data.get("steps", [])
+            ],
+            pr=pr,
+            already_applied=bool(data.get("already_applied")),
+            already_applied_detail=data.get("already_applied_detail", ""),
+            self_heal_prediction=data.get("self_heal_prediction"),
+            verification=verification,
+            escalated=bool(data.get("escalated")),
+            escalation_reason=data.get("escalation_reason", ""),
+            compensations=list(data.get("compensations", [])),
+        )
+
+    def _save_saga(run: SagaRun) -> None:
+        """Persist a saga run and its PR / verification, so a
+        restart resumes the saga where it stopped."""
+        store.save_saga_run(run.to_dict())
+        if run.pr is not None:
+            pr_dict = dict(run.pr.to_dict())
+            pr_dict["incident_id"] = run.incident_id
+            store.save_revert_pr(pr_dict)
+        if run.verification is not None:
+            store.save_verification(
+                run.incident_id, run.verification.to_dict()
+            )
+
+    def _walk(incident_id: str, target: str) -> None:
+        """Walk the incident to `target` through the legal
+        transitions (BFS over the Section 9 state machine). A
+        target that is unreachable from the current status is
+        left alone — the incident keeps its prior state."""
+        incident = _load_incident(incident_id)
+        current = incident["status"]
+        if current == target:
+            return
+        # BFS for the shortest legal path.
+        queue: list[tuple[str, list[str]]] = [(current, [])]
+        seen = {current}
+        path: list[str] | None = None
+        while queue:
+            node, trail = queue.pop(0)
+            for nxt in TRANSITIONS.get(node, ()):
+                if nxt in seen:
+                    continue
+                if nxt == target:
+                    path = trail + [nxt]
+                    queue.clear()
+                    break
+                seen.add(nxt)
+                queue.append((nxt, trail + [nxt]))
+            if path is not None:
+                break
+        if path is None:
+            return
+        for step in path:
+            _move(incident_id, step)
+
+    def _sync_incident_to_saga(incident_id: str, run: SagaRun) -> None:
+        """Mirror the saga's progress on the incident lifecycle:
+        the PR waiting for approval is AWAITING_APPROVAL, a merged
+        PR is EXECUTING, a finished verification is VERIFYING, a
+        compensated/failed saga is ESCALATED."""
+        if run.status == SAGA_AWAITING_APPROVAL:
+            _walk(incident_id, STATUS_PLANNING)
+            _walk(incident_id, STATUS_AWAITING_APPROVAL)
+        elif run.status in (
+            SAGA_AWAITING_SYNC,
+            SAGA_SYNC_PENDING,
+            SAGA_AWAITING_VERIFICATION,
+        ):
+            _walk(incident_id, STATUS_PLANNING)
+            _walk(incident_id, STATUS_AWAITING_APPROVAL)
+            _walk(incident_id, STATUS_EXECUTING)
+        elif run.status == SAGA_DONE:
+            _walk(incident_id, STATUS_PLANNING)
+            _walk(incident_id, STATUS_AWAITING_APPROVAL)
+            _walk(incident_id, STATUS_EXECUTING)
+            _walk(incident_id, STATUS_VERIFYING)
+        elif run.status in (SAGA_COMPENSATED, SAGA_FAILED):
+            _walk(incident_id, STATUS_PLANNING)
+            _walk(incident_id, STATUS_ESCALATED)
+
+    def run_advanced_chain(scenario_id: str, actor: str = ACTOR_AUTO) -> dict:
+        """Observe (R8) → Attribute (R10) for an advanced scenario
+        (I–Q) or variant. One active incident per scenario. The
+        severity comes from the measured impact (R3): a supported
+        attribution (a real failure signal) is SEV-2, a latent
+        correlated cause with no failure in the window is SEV-3,
+        and a declined attribution is UNATTRIBUTED. The 72h page
+        decision is recorded in the severity reason — it informs,
+        but does not decide, the severity."""
+        for existing in store.list_incidents(scenario_id=scenario_id):
+            if existing["status"] != STATUS_RESOLVED:
+                return _incident_view(existing["id"])
+        data = _stored_telemetry(scenario_id)
+        result72 = evaluate_72h(data, config)
+        attr = attribute_advanced(data)
+
+        number = store.count_incidents_for_scenario(scenario_id) + 1
+        incident_id = f"INC-{scenario_id}-{number:03d}"
+        resolved = [
+            i
+            for i in store.list_incidents(scenario_id=scenario_id)
+            if i["status"] == STATUS_RESOLVED
+        ]
+        page = result72.page_decision
+        if attr.status == STATUS_NEEDS_REVIEW:
+            severity = "UNATTRIBUTED"
+            severity_reason = (
+                f"attribution declined: {attr.reason}; 72h page "
+                f"decision {page.get('decision', '')}"
+            )
+        elif attr.strength == "supported":
+            # R3: severity comes from the measured impact, not the
+            # page decision alone. A 30-minute spike does not page
+            # the 72h ladder (Tier 1 needs 14.4x over a full hour),
+            # but the failure signal is real and ongoing — SEV-2.
+            severity = "SEV-2"
+            severity_reason = (
+                f"failure signal present ({attr.mechanism}); 72h "
+                f"page decision {page.get('decision', '')} "
+                f"({page.get('reason', '')}); {attr.reason}"
+            )
+        else:
+            # Correlated only: a latent risk with no failure signal
+            # in the window (scenario J) — SEV-3.
+            severity = "SEV-3"
+            severity_reason = (
+                f"no failure signal in the window (correlated "
+                f"cause only); 72h page decision "
+                f"{page.get('decision', '')}; {attr.reason}"
+            )
+        incident = {
+            "id": incident_id,
+            "scenario_id": scenario_id,
+            "summary": (
+                f"{data['title']} — "
+                f"{attr.mechanism or 'no failure signal'}: "
+                f"{attr.reason}"
+            ),
+            "severity": severity,
+            "severity_reason": severity_reason,
+            "status": STATUS_DETECTED,
+            "decision_state": {
+                "attribution": "pending",
+                "plan": "pending",
+                "verification": "pending",
+                "closure": "pending",
+            },
+            "attribution": attr.to_dict(),
+            "blast": {},
+            "plan": {},
+            "error_budget_consumed": int(
+                result72.to_dict()["overall"]["total_errors"]
+            ),
+            "error_budget_remaining": max(
+                0,
+                burn_core.budget_total_failures(config.slo)
+                - int(result72.to_dict()["overall"]["total_errors"]),
+            ),
+            "failed_verifications": 0,
+            "previous_incident_id": resolved[-1]["id"] if resolved else None,
+        }
+        store.create_incident(incident)
+        _event(
+            incident_id,
+            EVENT_INCIDENT_DETECTED,
+            actor,
+            f"anomaly detected in advanced scenario {scenario_id} "
+            f"({data['title']}): 72h page decision "
+            f"{page.get('decision', '')}",
+        )
+        _event(
+            incident_id,
+            EVENT_INDICATOR_COMPUTED,
+            actor,
+            f"72h evaluation: overall error rate "
+            f"{result72.to_dict()['overall']['error_rate']:.2%} "
+            f"({result72.to_dict()['overall']['total_errors']} errors / "
+            f"{result72.to_dict()['overall']['total_requests']} requests); "
+            f"page decision {page.get('decision', '')}",
+            {"slo72": result72.to_dict(), "page_decision": page},
+        )
+        _move(incident_id, "ATTRIBUTING")
+        if attr.status == STATUS_NEEDS_REVIEW:
+            _event(
+                incident_id,
+                EVENT_CAUSE_DECLINED,
+                actor,
+                attr.reason,
+                {"missing": list(attr.missing)},
+            )
+            _move(incident_id, STATUS_NEEDS_REVIEW)
+            return _incident_view(incident_id)
+        _event(
+            incident_id,
+            EVENT_CAUSE_ATTRIBUTED,
+            actor,
+            attr.reason,
+            {
+                "mechanism": attr.mechanism,
+                "strength": attr.strength,
+                "top_candidate": (
+                    attr.top_candidate.to_dict()
+                    if attr.top_candidate
+                    else None
+                ),
+                "dependency": attr.dependency,
+                "exonerations": attr.exonerations,
+                "discriminator": attr.discriminator,
+            },
+        )
+        _event(
+            incident_id,
+            EVENT_SEVERITY_CHANGED,
+            actor,
+            f"severity {severity}: {severity_reason}",
+        )
+        _move(incident_id, STATUS_ATTRIBUTED)
+        return _incident_view(incident_id)
+
     def _service_directory() -> dict:
         """The service directory, from the fixtures' own context
         (union across A–H, cached)."""
@@ -764,7 +1122,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 4 — Part II (R7+R8+R9)",
+            "phase": "Phase 5 — Part II (R10+R11+R12)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -790,7 +1148,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 4 — Part II (R7+R8+R9)",
+            "phase": "Phase 5 — Part II (R10+R11+R12)",
             "db": "ok",
             "timezone": {
                 "store": config.timezone.store,
@@ -1111,7 +1469,8 @@ def create_app(
                 422,
                 "INVALID_INPUT",
                 "field 'scenario' is required",
-                "Send {'scenario': 'A'} — one of A–H.",
+                "Send {'scenario': 'A'} — one of A–H — or an advanced "
+                "scenario I–Q (or a variant name).",
             )
         actor = str(body.get("actor") or ACTOR_AUTO)
         existing = [
@@ -1123,13 +1482,232 @@ def create_app(
             view = _incident_view(existing[0]["id"])
             view["existing"] = True
             return view
-        view = run_chain(scenario, actor)
+        advanced_ids = {s["id"] for s in advanced.list_scenarios()} | {
+            name[:-5] for name in advanced.list_variants()
+        }
+        if scenario in advanced_ids:
+            view = run_advanced_chain(scenario, actor)
+        else:
+            view = run_chain(scenario, actor)
         view["existing"] = False
         return JSONResponse(status_code=201, content=view)
 
     @app.get("/incidents/{incident_id}")
     def get_incident(incident_id: str) -> dict:
         return _incident_view(incident_id)
+
+    @app.get("/attribution/candidates")
+    def attribution_candidates(scenario: str = "I") -> dict:
+        """R10: the ranked candidates + discriminator for an
+        advanced scenario (I–Q) or a variant. Reads the stored
+        telemetry backends, never the raw fixture file."""
+        data = _stored_telemetry(scenario)
+        result = attribute_advanced(data)
+        return {
+            "scenario_id": scenario,
+            "title": data["title"],
+            **result.to_dict(),
+        }
+
+    @app.post("/incidents/{incident_id}/revert-pr")
+    def open_revert_pr(incident_id: str, body: dict) -> dict:
+        """R11: open the field-level revert PR for the incident's
+        attributed cause and start the saga (safety chain + PR).
+        Idempotent: a second call returns the existing saga run."""
+        actor = str(body.get("actor") or "sre-demo")
+        incident = _load_incident(incident_id)
+        existing = store.get_saga_run_for_incident(incident_id)
+        if existing is not None:
+            view = dict(existing)
+            view["existing"] = True
+            return view
+        attribution = incident["attribution"] or {}
+        top = attribution.get("top_candidate")
+        if not top:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                "no attributed cause to revert: the incident's "
+                "attribution has no top candidate",
+                f"The incident is {incident['status']} with "
+                f"attribution status {attribution.get('status', '')}.",
+            )
+        candidate = _candidate_from_dict(top)
+        data = _stored_telemetry(incident["scenario_id"])
+        run = run_saga(
+            data,
+            candidate,
+            attribution.get("mechanism"),
+            config,
+            incident_id,
+        )
+        _save_saga(run)
+        _event(
+            incident_id,
+            EVENT_PLAN_PROPOSED,
+            actor,
+            (
+                f"revert PR proposed: {run.pr.title}"
+                if run.pr is not None
+                else f"revert already applied: {run.already_applied_detail}"
+            ),
+            {"saga": run.to_dict()},
+        )
+        if run.status == SAGA_AWAITING_APPROVAL:
+            _event(
+                incident_id,
+                EVENT_APPROVAL_REQUESTED,
+                actor,
+                "approval required before the revert PR merges",
+                {"saga_id": run.id, "approver_role": APPROVER_ROLE},
+            )
+        if run.escalated:
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                run.escalation_reason,
+                {"saga": run.to_dict()},
+            )
+        _sync_incident_to_saga(incident_id, run)
+        view = run.to_dict()
+        view["existing"] = False
+        return JSONResponse(status_code=201, content=view)
+
+    @app.post("/incidents/{incident_id}/saga")
+    def drive_saga(incident_id: str, body: dict) -> dict:
+        """Drive the saga: start | approve | advance.
+
+        `simulate` carries the local stand-in controls for the
+        world outside Git: {"sync_confirmed": bool,
+        "fail_at": step name, "post_revert_counters": [...],
+        "post_revert_window": {...}}. The response labels the
+        simulation wherever it is used."""
+        action = str(body.get("action", "") or "")
+        if action not in ("start", "approve", "advance"):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'action' must be 'start', 'approve' or "
+                "'advance'",
+            )
+        actor = str(body.get("actor") or "sre-demo")
+        stored = store.get_saga_run_for_incident(incident_id)
+        if stored is None:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                "no saga run for this incident — open the revert "
+                "PR first (POST /incidents/{id}/revert-pr)",
+            )
+        incident = _load_incident(incident_id)
+        top = (incident["attribution"] or {}).get("top_candidate")
+        if not top:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                "the incident's attribution has no top candidate "
+                "to revert",
+            )
+        if action == "approve" and not str(body.get("approver", "") or ""):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'approver' is required for action 'approve'",
+            )
+        candidate = _candidate_from_dict(top)
+        data = _stored_telemetry(incident["scenario_id"])
+        prior = _saga_from_dict(stored)
+        git_state = dict(body.get("simulate") or {})
+        approver = (
+            str(body.get("approver", ""))
+            if action == "approve"
+            else None
+        )
+        run = run_saga(
+            data,
+            candidate,
+            (incident["attribution"] or {}).get("mechanism"),
+            config,
+            incident_id,
+            git_state=git_state,
+            approver=approver,
+            prior_run=prior,
+        )
+        _save_saga(run)
+        prior_pr_merged = bool(
+            prior.pr is not None and prior.pr.status == "merged"
+        )
+        if run.pr is not None and run.pr.status == "merged" and not prior_pr_merged:
+            _event(
+                incident_id,
+                EVENT_ACTION_EXECUTED,
+                actor,
+                f"revert PR {run.pr.id} approved by "
+                f"{run.pr.approved_by} and merged as "
+                f"{run.pr.merge_revision}",
+                {"saga": run.to_dict()},
+            )
+        if run.status == SAGA_DONE and run.verification is not None:
+            if run.verification.status == "verified":
+                _event(
+                    incident_id,
+                    EVENT_RECOVERY_VERIFIED,
+                    actor,
+                    run.verification.detail,
+                    {"verification": run.verification.to_dict()},
+                )
+            else:
+                _event(
+                    incident_id,
+                    EVENT_INDICATOR_COMPUTED,
+                    actor,
+                    f"verification recorded: {run.verification.detail}",
+                    {"verification": run.verification.to_dict()},
+                )
+        if run.status in (SAGA_COMPENSATED, SAGA_FAILED):
+            _event(
+                incident_id,
+                EVENT_ACTION_REFUSED,
+                actor,
+                run.escalation_reason,
+                {"saga": run.to_dict()},
+            )
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                run.escalation_reason,
+                {"saga": run.to_dict()},
+            )
+        _sync_incident_to_saga(incident_id, run)
+        return run.to_dict()
+
+    @app.get("/incidents/{incident_id}/saga")
+    def get_saga(incident_id: str) -> dict:
+        run = store.get_saga_run_for_incident(incident_id)
+        if run is None:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"no saga run for incident {incident_id!r}",
+                "Open the revert PR first "
+                "(POST /incidents/{id}/revert-pr).",
+            )
+        return run
+
+    @app.get("/incidents/{incident_id}/verification")
+    def get_verification(incident_id: str) -> dict:
+        verification = store.get_verification(incident_id)
+        if verification is None:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"no verification for incident {incident_id!r}",
+                "The saga has not verified this incident yet — "
+                "drive it to the verify step first.",
+            )
+        return verification
 
     @app.post("/incidents/{incident_id}/attribution")
     def attribution_decision(incident_id: str, body: dict) -> dict:

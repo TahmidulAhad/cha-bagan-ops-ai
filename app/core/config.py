@@ -158,6 +158,14 @@ class Slo72Config:
 
 
 @dataclass(frozen=True)
+class VerifyConfig:
+    """R12 Verify: cause-removed and symptom-resolved are two
+    separate checks, with a hold period between them."""
+
+    hold_minutes: int = 15  # minutes to observe after the cause is removed before judging the symptom
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     slo: SloConfig
     exclusions: ExclusionConfig = field(default_factory=ExclusionConfig)
@@ -170,3 +178,4 @@ class PlatformConfig:
     timezone: TimezoneConfig = field(default_factory=TimezoneConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     slo72: Slo72Config = field(default_factory=Slo72Config)
+    verify: VerifyConfig = field(default_factory=VerifyConfig)

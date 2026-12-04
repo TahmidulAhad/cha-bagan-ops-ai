@@ -137,6 +137,30 @@ CREATE TABLE IF NOT EXISTS telemetry_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+-- R10–R12 (Phase 5): the revert PRs, the saga runs and the
+-- two-part verifications. A saga run is stored as one JSON row
+-- (steps, PR, compensations, verification) and replaced on each
+-- advance, so a restart resumes the saga where it stopped.
+CREATE TABLE IF NOT EXISTS revert_prs (
+    id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL,
+    pr_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS saga_runs (
+    id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL,
+    run_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS verifications (
+    incident_id TEXT PRIMARY KEY,
+    verification_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -703,3 +727,79 @@ class SqliteStore:
             "SELECT value FROM telemetry_state WHERE key = ?", (key,)
         ).fetchone()
         return row["value"] if row is not None else None
+
+    # ------------------------------------------------ R10–R12 (Phase 5)
+
+    def save_revert_pr(self, pr: dict) -> None:
+        """Insert or replace one revert PR (id supplied by the caller)."""
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO revert_prs (id, incident_id, pr_json)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     incident_id = excluded.incident_id,
+                     updated_at = datetime('now'),
+                     pr_json = excluded.pr_json""",
+                (pr["id"], pr["incident_id"], json.dumps(pr)),
+            )
+
+    def get_revert_pr(self, pr_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT pr_json FROM revert_prs WHERE id = ?", (pr_id,)
+        ).fetchone()
+        return json.loads(row["pr_json"]) if row else None
+
+    def list_revert_prs(self, incident_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT pr_json FROM revert_prs WHERE incident_id = ? "
+            "ORDER BY created_at",
+            (incident_id,),
+        ).fetchall()
+        return [json.loads(row["pr_json"]) for row in rows]
+
+    def save_saga_run(self, run: dict) -> None:
+        """Insert or replace one saga run (id supplied by the caller)."""
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO saga_runs (id, incident_id, run_json)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     incident_id = excluded.incident_id,
+                     updated_at = datetime('now'),
+                     run_json = excluded.run_json""",
+                (run["id"], run["incident_id"], json.dumps(run)),
+            )
+
+    def get_saga_run(self, run_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT run_json FROM saga_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        return json.loads(row["run_json"]) if row else None
+
+    def get_saga_run_for_incident(self, incident_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT run_json FROM saga_runs WHERE incident_id = ? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (incident_id,),
+        ).fetchone()
+        return json.loads(row["run_json"]) if row else None
+
+    def save_verification(self, incident_id: str, verification: dict) -> None:
+        """Insert or replace the two-part verification for an incident."""
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO verifications (incident_id, verification_json)
+                   VALUES (?, ?)
+                   ON CONFLICT(incident_id) DO UPDATE SET
+                     updated_at = datetime('now'),
+                     verification_json = excluded.verification_json""",
+                (incident_id, json.dumps(verification)),
+            )
+
+    def get_verification(self, incident_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT verification_json FROM verifications "
+            "WHERE incident_id = ?",
+            (incident_id,),
+        ).fetchone()
+        return json.loads(row["verification_json"]) if row else None

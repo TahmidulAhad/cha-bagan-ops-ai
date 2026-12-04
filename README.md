@@ -66,6 +66,11 @@ Or: `./run.sh` (creates the venv and installs deps on first run).
 | `GET /slo72?scenario=I` | R8: 72h SLI, all 4 burn tiers + worst long-window burn, no-data alerts, counter resets, latency SLI (p99), per-merchant SLI, queueing-before-first-503 |
 | `GET /evidence?scenario=I&query=...` | R9: PromQL/LogQL/TraceQL query + joined evidence + named gaps |
 | `GET /evidence/bundle?scenario=I` | R9: the three default queries + joins + calibrated insufficient-evidence assessment |
+| `GET /attribution/candidates?scenario=I` | R10: ranked candidates + discriminator for an advanced scenario (I–Q) or variant — all four change sources, mechanism-scored, recency never a score |
+| `POST /incidents/{id}/revert-pr` | R11: open the field-level revert PR and start the saga (safety chain + PR); idempotent — a second call returns the existing run |
+| `POST /incidents/{id}/saga` | R11: drive the saga — `start` \| `approve` (needs `approver`) \| `advance` (optional `simulate` controls for the GitOps controller) |
+| `GET /incidents/{id}/saga` | R11: the saga run — steps, PR, compensations, self-heal prediction |
+| `GET /incidents/{id}/verification` | R12: the two-part verification — cause-removed / symptom-resolved + hold status + held steps |
 | `POST /incidents/{id}/actions` | execute an approved action; idempotent on replay (alias: `/execute`) |
 | `POST /incidents/{id}/verification` | record a verified recovery, or return the incident to planning |
 | `POST /incidents/{id}/closure` | close with recovery + budget consumed; refuses without a verification |
@@ -168,12 +173,17 @@ behaviours. **65 checks, all PASS.**
 config.yaml            SLO, budget, ladder, exclusions — never hard-coded
 app/core/              domain: SLI, burn rate, attribution, blast radius,
                        remediation plan + safety gate, idempotent
-                       execution, lifecycle, config model, ports. Pure
+                       execution, lifecycle, config model, ports,
+                       72h SLO, evidence queries, R10 ranking,
+                       R11 Git Saga, R12 cause-vs-symptom. Pure
                        stdlib. NO framework/DB/HTTP/LLM import (enforced
                        by tests/test_architecture.py).
 app/adapters/          config_loader (YAML), fixture_loader (JSON),
-                       sqlite_store (requests + SLI results + incidents
-                       + history + action executions)
+                       advanced_loader (I–Q + variants), otel_collector
+                       (stand-in pipeline), sqlite_store (requests + SLI
+                       results + incidents + history + action executions
+                       + telemetry backends + revert PRs + saga runs +
+                       verifications)
 app/api/               FastAPI — thin layer, no decision logic
 app/ui/                plain HTML/JS demo page (no build step)
 fixtures/              Official organizer fixtures A–H, corrected reading (see fixtures/README.md)
@@ -185,6 +195,8 @@ tests/                 pytest — SLI, burn, attribution, blast, loader,
 docs/ADR-001-*.md      why dual-window + exclusions
 docs/ADR-002-*.md      the severity formula (R3)
 docs/ADR-003-*.md      the safety gate, GitOps conflict, idempotency, closure (R4–R6)
+docs/ADR-004-*.md      the Collector stand-in (R7)
+docs/ADR-005-*.md      R10 ranking, R11 Git Saga, R12 cause-vs-symptom
 ```
 
 ## Fixtures
@@ -233,8 +245,60 @@ loader validates the columns and fails loudly on a malformed file.
 
 Verified live: `scripts/verify_acceptance_part2.py` checks the
 platform against `pset_final/tests/acceptance/cases-part2.json` —
-**18/18 pass** (I, J, N, P covered by R7–R9; K, L, M, O, Q need
-R10+; R needs R15/R16).
+**30/30 pass** (I–M covered by R7–R12; N, P by R7–R9; O, Q need
+R13+; R needs R15/R16).
+
+## Phase 5 — Part II second chunk (R10+R11+R12)
+
+- **R10 Attribute across sources** (`app/core/attribute2.py`):
+  every 5xx/429 classified by response_flags × reporter (UO at
+  reporter=source is a client-side pool overflow; the same 503 at
+  reporter=destination is the upstream itself failing; UH ejection,
+  UT deadline, RL mesh shedding). Change events from **four
+  sources** — Git, GitOps sync, K8s audit, feature flags — all
+  ranked with a score (mechanism 0–2 + target 0–1 + temporal 0–1
+  + corroboration 0–0.5) and the discriminator that separates
+  them. **Recency is never a score**: the 5-minute-old commit in
+  J is ruled out, the 3-hour-old pool cut is the cause
+  (strength "correlated" — no failure signal yet to prove it).
+  A `get` in the audit log is a read, not a change. An emergency
+  change is a **mitigation**, never a cause candidate — in the
+  revert-conflict variant the EMERGENCY queue cap (f3e8d21) is
+  listed as a mitigation and the original cap (a41f9c2) ranks
+  first. When no change explains the failure the platform
+  declines — or names the dependency the evidence points at (L:
+  ledger-service database pool 100/100, mesh exonerated).
+- **R11 Remediate through Git as a Saga** (`app/core/saga.py`):
+  safety chain (the R4 gate; a self-heal refusal is the reason
+  to go through Git, not a block) → revert PR → approval + five
+  CI checks → sync confirmed → verify. The PR carries a
+  **field-level diff** — one field back to its pre-change value,
+  never a whole-commit revert: later changes on the same object
+  are preserved (including an EMERGENCY one), a later change on
+  the same field is a hard conflict and the saga refuses. A deny
+  window is SYNC_PENDING, not a failure; a slow controller that
+  reconciles drift is predicted (flux: the 01:45 out-of-band fix
+  was reverted at 01:54, 9 minutes later — the fix must be in
+  Git). Every completed step records its compensation; a step
+  failure compensates in reverse and escalates. When the field
+  is already restored and synced (M: aa31b78 + sync 01:51) the
+  saga records "already_applied" and opens no PR.
+- **R12 Verify cause vs symptom** (`app/core/verify2.py`): two
+  separate checks with a `hold_minutes: 15` hold between them
+  (`config.yaml` `verify:`). M: cause removed (config back at
+  200 + sync confirmed + UO flat) but symptom persists (15.80%
+  error rate over the hold window vs 0.10% allowed) — the
+  incident reports "cause removed, symptom persists", holds the
+  circuit-break/load-shedding step, does not close, and does not
+  re-apply the revert. The symptom is pending until the hold
+  elapses, never guessed early.
+
+Verified live: `POST /incidents {"scenario": "M"}` →
+`POST /incidents/{id}/revert-pr` → saga `done`, verification
+`cause_removed_symptom_persists`, incident VERIFYING, closure
+refused (409). `POST /incidents {"scenario": "I"}` → revert PR
+open → approve → `awaiting_sync` → advance with
+`simulate: {"sync_confirmed": true}` → `awaiting_verification`.
 
 ## Tests
 
@@ -258,7 +322,18 @@ latency SLI, queueing), evidence queries/joins/gaps (PromQL/LogQL/
 TraceQL, broken joins reported, P calibrated insufficient),
 Collector (stand-in stages, outage→degraded + recovery without
 double count, real-mode unreachable reported honestly), and the
-Phase 4 API chain.**
+Phase 4 API chain — plus 41 Phase 5 tests: R10 ranking (I both
+changes + discriminator, J innocent commit ruled out, K flag flip
+outside Git, L mesh exonerated + dependency named, M revert as a
+record, http2 binding limit vs the red herring, stats-missing gap,
+authorship kept separate, emergency as mitigation), R11 saga
+(field-level diff preserving the emergency change, hard conflict
+refusal, sync window SYNC_PENDING, flux prediction, reverse
+compensation on a mid-saga failure, M end-to-end), R12
+(cause-removed/symptom-persists + held shedding step, hold
+pending, clean-window verified, flux re-apply caught), and the
+Phase 5 API chain (candidates, advanced incidents, saga flow,
+M full flow + closure refused).**
 
 ## Config
 
@@ -269,13 +344,13 @@ and tier decisions recompute from the same stored data.
 
 ## What is NOT here yet (next steps)
 
-- **Part II continued (R10–R17):** attribute across the 4 change
-  sources + rank candidates (R10), remediate through Git as a Saga
-  (R11), verify cause-removed vs symptom-resolved with a hold
-  period (R12), platform self-telemetry + dead-man's switch (R13),
-  calibration + post-incident review (R14), bounded agent loop +
-  guardrails as code (R15/R16), two API instances + load balancer
-  (R17).
+- **Part II continued (R13–R17):** platform self-telemetry +
+  dead-man's switch (R13), calibration + post-incident review
+  (R14), bounded agent loop + guardrails as code (R15/R16), two
+  API instances + load balancer (R17). Scenarios N–R are still
+  open: N (latency SLI — R8 done, blast radius pending), O (alert
+  storm → one incident), P (blind spot — R9 done, R10 decline
+  pending), Q (prompt injection — R16), R (faulty model — R15/R16).
 
 ## Honest limitations
 

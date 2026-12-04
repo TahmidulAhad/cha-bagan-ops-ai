@@ -22,6 +22,7 @@ from ..core.config import (
     TelemetryConfig,
     Tier,
     TimezoneConfig,
+    VerifyConfig,
 )
 
 
@@ -166,6 +167,11 @@ def load_config(path: str | Path) -> PlatformConfig:
             f"or 'timeslices', got {slo72.budgeting_method!r}"
         )
 
+    verify_raw = raw.get("verify", {})
+    verify = VerifyConfig(
+        hold_minutes=int(verify_raw.get("hold_minutes", 15)),
+    )
+
     return PlatformConfig(
         slo=slo,
         exclusions=exclusions,
@@ -178,4 +184,5 @@ def load_config(path: str | Path) -> PlatformConfig:
         timezone=timezone,
         telemetry=telemetry,
         slo72=slo72,
+        verify=verify,
     )
