@@ -105,5 +105,34 @@ def test_load_endpoint_is_idempotent(client):
 def test_ui_served_at_root(client):
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "Judgement 1" in resp.text
+    assert "Judgement 2" in resp.text
+    assert "Judgement 2 — attribution (R2)" in resp.text
+    assert "Blast radius &amp; severity (R3)" in resp.text
     assert "Official organizer fixtures (corrected reading)" in resp.text
+
+
+def test_attribute_endpoint(client):
+    resp = client.get("/attribute?scenario=A")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "ATTRIBUTED"
+    assert data["object_name"] == "ledger-service"
+    assert data["change_event"]["id"] == "a41f9c2"
+    assert {link["kind"] for link in data["evidence"]} >= {
+        "metric",
+        "log",
+        "trace",
+    }
+
+
+def test_blast_radius_endpoint(client):
+    resp = client.get("/blast-radius?scenario=E")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["severity"] == "SEV-2"
+    assert data["named_entity"] == "payments-api-7d9f8c6b5-x4k2p"
+
+
+def test_attribute_unknown_scenario_404(client):
+    assert client.get("/attribute?scenario=Z").status_code == 404
+    assert client.get("/blast-radius?scenario=Z").status_code == 404

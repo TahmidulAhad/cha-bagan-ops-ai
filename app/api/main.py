@@ -1,9 +1,10 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 1: Judgement 1 / R1).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 2: Judgement 2 / R2+R3).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
-calls the pure core for SLI and burn-rate math, and returns JSON. No
-decision logic lives here — that is the core's job, so the same
-computation runs identically in tests, in the API and in the CLI.
+calls the pure core for SLI, burn-rate, attribution and blast-radius
+math, and returns JSON. No decision logic lives here — that is the
+core's job, so the same computation runs identically in tests, in the
+API and in the CLI.
 
 Endpoints
 ----------
@@ -12,6 +13,10 @@ GET  /scenarios                 the eight baseline scenarios + load state
 POST /scenarios/{id}/load       load a fixture into SQLite (idempotent)
 GET  /sli?scenario=A            honest SLI with per-exclusion counts
 GET  /burn-rate?scenario=A      burn-rate ladder + page decision
+GET  /attribute?scenario=A      R2 attribution (object/field/values +
+                                evidence links + ruled-out alternatives,
+                                or NEEDS_REVIEW)
+GET  /blast-radius?scenario=A   R3 blast radius + severity
 GET  /                          the demo UI (plain HTML/JS)
 
 GET /sli and /burn-rate auto-load the scenario on first use, so the
@@ -28,10 +33,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..adapters import FixtureError, FixtureLoader, SqliteStore, load_config
-from ..core import burn as burn_core
+from ..core import assess_blast, attribute, burn as burn_core
 from ..core import compute_sli
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def create_app(
@@ -124,13 +129,47 @@ def create_app(
             "page_decision": decision,
         }
 
+    def judgement2(scenario_id: str) -> tuple[dict, dict]:
+        """(attribution dict, blast dict) for one scenario, via the
+        core. Loads the full fixture (metrics, logs, traces,
+        revisions) — the R1 endpoints only need observations."""
+        try:
+            fixture = fixtures.load_scenario(scenario_id)
+        except FixtureError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        sli = compute_sli(
+            scenario_id,
+            fixture["window_start"],
+            fixture["window_end"],
+            fixture["observations"],
+            config.exclusions,
+        )
+        evaluations = burn_core.evaluate_tiers(
+            sli.failed_countable, sli.countable, sli.observed_seconds, config
+        )
+        decision = burn_core.page_decision(evaluations)
+        firing = decision["decision"] == "PAGE"
+        result = attribute(fixture)
+        blast = assess_blast(
+            scenario_id,
+            sli,
+            fixture["observations"],
+            fixture["log_lines"],
+            fixture["trace_spans"],
+            result,
+            page_firing=firing,
+            page_threshold=config.tiers[0].threshold,
+            allowed_error_rate=config.slo.allowed_error_rate,
+        )
+        return result.to_dict(), blast.to_dict()
+
     @app.get("/health")
     def health() -> dict:
         return {
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 1 — Judgement 1 (R1)",
+            "phase": "Phase 2 — Judgement 2 (R2+R3)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -165,6 +204,16 @@ def create_app(
     @app.get("/burn-rate")
     def burn_rate_endpoint(scenario: str = "A") -> dict:
         return burn_payload(scenario)
+
+    @app.get("/attribute")
+    def attribute_endpoint(scenario: str = "A") -> dict:
+        result, _ = judgement2(scenario)
+        return result
+
+    @app.get("/blast-radius")
+    def blast_radius_endpoint(scenario: str = "A") -> dict:
+        _, blast = judgement2(scenario)
+        return blast
 
     ui_dir = Path(__file__).resolve().parent.parent / "ui"
     if ui_dir.is_dir():

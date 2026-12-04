@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CHA-BAGAN OPS AI — Judgement 1 (R1)</title>
+<title>CHA-BAGAN OPS AI — Judgement 2 (R2+R3)</title>
 <style>
   :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
           --red:#f87171; --green:#4ade80; --amber:#facc15; --blue:#60a5fa; }
@@ -45,8 +45,8 @@
 </head>
 <body>
 <header>
-  <h1>CHA-BAGAN OPS AI — Judgement 1: Is the SLO really burning?</h1>
-  <p>Kolapata Pay · payments-api · honest SLI at the gateway edge (R1) · Phase 1</p>
+  <h1>CHA-BAGAN OPS AI — Judgement 2: What broke, and how bad is it?</h1>
+  <p>Kolapata Pay · payments-api · honest SLI (R1) + attribution (R2) + blast radius &amp; severity (R3) · Phase 2</p>
 </header>
 <main>
   <div class="warn"><strong>Official organizer fixtures (corrected reading)</strong> — from
@@ -55,6 +55,44 @@
 
   <div class="scen" id="scenarios"></div>
   <div id="err"></div>
+
+  <div class="row">
+    <div class="card">
+      <h2>Judgement 2 — attribution (R2)</h2>
+      <div id="attrStatus"><span class="badge nopage">—</span></div>
+      <div class="sub" id="attrReason">—</div>
+      <table>
+        <tbody id="attrBody"></tbody>
+      </table>
+      <p class="note" id="attrChange">—</p>
+    </div>
+    <div class="card">
+      <h2>Blast radius &amp; severity (R3)</h2>
+      <div id="sevBadge"><span class="badge nopage">—</span></div>
+      <div class="sub" id="sevReason">—</div>
+      <table>
+        <tbody id="blastBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Evidence — every claim links to a real record</h2>
+    <table>
+      <thead><tr><th>Kind</th><th>ID</th><th>Detail</th><th>Why it matters</th></tr></thead>
+      <tbody id="evidenceBody"></tbody>
+    </table>
+    <p class="note">At least one metric series, one log line and one trace span.
+    If any category is missing, the platform declines to attribute (NEEDS_REVIEW) instead of guessing.</p>
+  </div>
+
+  <div class="card">
+    <h2>Ruled out — alternatives checked against the data and rejected</h2>
+    <table>
+      <thead><tr><th>Alternative</th><th>Why it is ruled out</th></tr></thead>
+      <tbody id="ruledOutBody"></tbody>
+    </table>
+  </div>
 
   <div class="row">
     <div class="card">
@@ -129,10 +167,42 @@ async function loadScenarios() {
 async function render() {
   $("err").textContent = "";
   try {
-    const [sli, br] = await Promise.all([
+    const [sli, br, attr, blast] = await Promise.all([
       fetch("/sli?scenario=" + current).then(r => { if (!r.ok) throw new Error("SLI " + r.status); return r.json(); }),
       fetch("/burn-rate?scenario=" + current).then(r => { if (!r.ok) throw new Error("burn-rate " + r.status); return r.json(); }),
+      fetch("/attribute?scenario=" + current).then(r => { if (!r.ok) throw new Error("attribute " + r.status); return r.json(); }),
+      fetch("/blast-radius?scenario=" + current).then(r => { if (!r.ok) throw new Error("blast-radius " + r.status); return r.json(); }),
     ]);
+    $("attrStatus").innerHTML = '<span class="badge ' + (attr.status === "ATTRIBUTED" ? "page" : "nofire") + '">' + attr.status + "</span>" +
+      (attr.mechanism ? ' <span class="sub">' + attr.mechanism + (attr.strength ? " · " + attr.strength : "") + "</span>" : "");
+    $("attrReason").textContent = attr.reason;
+    $("attrBody").innerHTML =
+      "<tr><td>Object</td><td>" + (attr.object_kind || "—") + " / " + (attr.object_name || "—") + "</td></tr>" +
+      "<tr><td>Field</td><td>" + (attr.field || "—") + "</td></tr>" +
+      "<tr><td>Change</td><td>" + (attr.old_value === null ? "—" : attr.old_value + " → " + attr.new_value) + "</td></tr>" +
+      (attr.change_event ? "<tr><td>Change event</td><td>" + attr.change_event.kind + " " + attr.change_event.id + (attr.change_event.author ? " · " + attr.change_event.author : "") + "</td></tr>" : "") +
+      (attr.missing && attr.missing.length ? "<tr><td>Missing</td><td>" + attr.missing.join(", ") + "</td></tr>" : "");
+    $("attrChange").textContent = attr.change_event && attr.change_event.message ? "“" + attr.change_event.message + "”" : "";
+
+    $("sevBadge").innerHTML = '<span class="badge ' + (blast.severity === "SEV-1" ? "page" : blast.severity === "SEV-2" ? "fire" : "nofire") + '">' + blast.severity + "</span>";
+    $("sevReason").textContent = blast.severity_reason;
+    const amp = blast.retry_amplification;
+    $("blastBody").innerHTML =
+      "<tr><td>Affected services</td><td>" + (blast.affected_services.join(", ") || "—") + "</td></tr>" +
+      "<tr><td>Affected routes</td><td>" + (blast.affected_routes.join(", ") || "—") + "</td></tr>" +
+      "<tr><td>Subset confinement</td><td>" + (blast.subset_confinement || "none — broad") + "</td></tr>" +
+      "<tr><td>User-visible</td><td>" + blast.user_visible.failures + " / " + blast.user_visible.requests + " (" + pct(blast.user_visible.error_rate, 2) + ")</td></tr>" +
+      "<tr><td>Internal (all attempts)</td><td>" + blast.internal.failures + " / " + blast.internal.requests + " (" + pct(blast.internal.error_rate, 2) + ")</td></tr>" +
+      (amp ? "<tr><td>Retry amplification</td><td>error-rate " + (amp.error_rate_amplification === null ? "—" : amp.error_rate_amplification.toFixed(2) + "×") + " · load " + (amp.load_amplification === null ? "—" : amp.load_amplification.toFixed(2) + "×") + " (" + amp.failed_first_attempts + " first-attempt failures → " + amp.failed_attempts + " failed attempts)</td></tr>" : "");
+
+    $("evidenceBody").innerHTML = (attr.evidence || []).map(e =>
+      "<tr><td>" + e.kind + "</td><td>" + e.id + "</td><td>" + e.summary + "</td><td>" + e.role + "</td></tr>"
+    ).join("") || "<tr><td colspan='4'>No evidence linked — attribution declined.</td></tr>";
+
+    $("ruledOutBody").innerHTML = (attr.ruled_out || []).map(r =>
+      "<tr><td>" + r.mechanism + "</td><td>" + r.reason + "</td></tr>"
+    ).join("") || "<tr><td colspan='2'>Nothing ruled out.</td></tr>";
+
     $("rawRate").textContent = pct(sli.raw.error_rate, 2);
     $("rawSub").textContent = sli.raw.failed + " failed / " + sli.total_requests + " requests in " + sli.window.observed_seconds + "s";
     $("honestSli").textContent = pct(sli.honest.sli, 2);
