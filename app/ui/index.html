@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHA-BAGAN OPS AI — Judgement 1 (R1)</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
+          --red:#f87171; --green:#4ade80; --amber:#facc15; --blue:#60a5fa; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family:system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { padding:18px 24px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+  main { max-width:980px; margin:0 auto; padding:20px 24px 40px; }
+  .row { display:flex; gap:16px; flex-wrap:wrap; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+          padding:16px 18px; margin-bottom:16px; flex:1; min-width:280px; }
+  .card h2 { margin:0 0 10px; font-size:15px; color:var(--muted);
+             text-transform:uppercase; letter-spacing:.06em; }
+  .big { font-size:34px; font-weight:700; }
+  .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+  .red { color:var(--red); } .green { color:var(--green); }
+  .amber { color:var(--amber); } .blue { color:var(--blue); }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px;
+           font-weight:700; font-size:13px; }
+  .badge.page { background:#7f1d1d; color:#fecaca; }
+  .badge.nopage { background:#14532d; color:#bbf7d0; }
+  .badge.fire { background:#7f1d1d; color:#fecaca; }
+  .badge.nofire { background:#334155; color:#cbd5e1; }
+  .note { font-size:13px; color:var(--muted); line-height:1.5; }
+  .scen { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 16px; }
+  .scen button { background:var(--panel); color:var(--text); border:1px solid var(--line);
+                 border-radius:8px; padding:8px 14px; cursor:pointer; font-size:14px; }
+  .scen button.active { background:var(--blue); color:#0f172a; border-color:var(--blue); font-weight:700; }
+  .warn { background:#451a03; border:1px solid #92400e; color:#fde68a;
+          border-radius:8px; padding:10px 14px; font-size:13px; margin-bottom:16px; line-height:1.5; }
+  #err { color:var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>CHA-BAGAN OPS AI — Judgement 1: Is the SLO really burning?</h1>
+  <p>Kolapata Pay · payments-api · honest SLI at the gateway edge (R1) · Phase 1</p>
+</header>
+<main>
+  <div class="warn"><strong>Official organizer fixtures (corrected reading)</strong> — from
+  github.com/LotifurShabbir/pset_final, fixtures/corrected/, seed 20261203.
+  Advanced scenarios I–Q and agentic faults are in fixtures/advanced/ and fixtures/agentic/.</div>
+
+  <div class="scen" id="scenarios"></div>
+  <div id="err"></div>
+
+  <div class="row">
+    <div class="card">
+      <h2>What the dashboard says (raw)</h2>
+      <div class="big red" id="rawRate">—</div>
+      <div class="sub" id="rawSub">—</div>
+    </div>
+    <div class="card">
+      <h2>Honest SLI — user-visible only</h2>
+      <div class="big green" id="honestSli">—</div>
+      <div class="sub" id="honestSub">—</div>
+    </div>
+    <div class="card">
+      <h2>Page decision</h2>
+      <div id="decision"><span class="badge nopage">—</span></div>
+      <div class="sub" id="decisionReason">—</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Exclusions — what was removed, and what the SLI would be without each one</h2>
+    <table>
+      <thead><tr><th>Rule</th><th class="num">Removed</th><th class="num">SLI without this rule</th><th class="num">Error rate without it</th></tr></thead>
+      <tbody id="exclBody"></tbody>
+    </table>
+    <p class="note">A reviewer can disagree with any rule and see the consequence.
+    Excluded requests are counted, never silently dropped.</p>
+  </div>
+
+  <div class="row">
+    <div class="card">
+      <h2>30-day error budget (SLO 99.9%)</h2>
+      <div class="big" id="budgetTotal">—</div>
+      <div class="sub" id="budgetSub">—</div>
+    </div>
+    <div class="card">
+      <h2>Burn rate — 5-minute window</h2>
+      <div class="big" id="burn5m">—</div>
+      <div class="sub" id="burn5mSub">—</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Burn-rate ladder — a tier fires only when its long AND short windows both exceed the threshold</h2>
+    <table>
+      <thead><tr><th>Tier</th><th>Windows</th><th class="num">Long burn</th><th class="num">Short burn</th><th class="num">Threshold</th><th class="num">Rate held</th><th>Fires?</th></tr></thead>
+      <tbody id="tierBody"></tbody>
+    </table>
+    <p class="note" id="assumptionNote"></p>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const pct = (x, d=2) => x === null || x === undefined ? "—" : (x*100).toFixed(d) + "%";
+const burn = x => x === null || x === undefined ? "—" : x.toFixed(2) + "×";
+let current = "A";
+
+async function loadScenarios() {
+  const r = await fetch("/scenarios");
+  const data = await r.json();
+  const box = $("scenarios");
+  box.innerHTML = "";
+  data.scenarios.forEach(s => {
+    const b = document.createElement("button");
+    b.textContent = s.id + " — " + s.title;
+    if (s.id === current) b.classList.add("active");
+    b.onclick = () => { current = s.id; document.querySelectorAll(".scen button").forEach(x => x.classList.remove("active")); b.classList.add("active"); render(); };
+    box.appendChild(b);
+  });
+}
+
+async function render() {
+  $("err").textContent = "";
+  try {
+    const [sli, br] = await Promise.all([
+      fetch("/sli?scenario=" + current).then(r => { if (!r.ok) throw new Error("SLI " + r.status); return r.json(); }),
+      fetch("/burn-rate?scenario=" + current).then(r => { if (!r.ok) throw new Error("burn-rate " + r.status); return r.json(); }),
+    ]);
+    $("rawRate").textContent = pct(sli.raw.error_rate, 2);
+    $("rawSub").textContent = sli.raw.failed + " failed / " + sli.total_requests + " requests in " + sli.window.observed_seconds + "s";
+    $("honestSli").textContent = pct(sli.honest.sli, 2);
+    $("honestSub").textContent = sli.honest.failed + " failed / " + sli.honest.countable_requests + " countable — error rate " + pct(sli.honest.error_rate, 2);
+
+    const d = br.page_decision;
+    $("decision").innerHTML = '<span class="badge ' + (d.decision === "PAGE" ? "page" : "nopage") + '">' + d.decision + "</span>";
+    $("decisionReason").textContent = d.reason + (d.firing_tiers.length ? " — firing: " + d.firing_tiers.join(", ") : "");
+
+    $("exclBody").innerHTML = sli.exclusions.map((e, i) => {
+      const w = sli.without_each_exclusion[i];
+      return "<tr><td>" + e.rule + "</td><td class='num'>" + e.removed + "</td><td class='num'>" + pct(w.sli, 2) + "</td><td class='num'>" + pct(w.error_rate, 2) + "</td></tr>";
+    }).join("");
+
+    $("budgetTotal").textContent = br.error_budget.total_allowed_failures.toLocaleString() + " allowed failures";
+    $("budgetSub").textContent = "Consumed in window: " + br.error_budget.consumed_in_window + " (" + br.error_budget.consumed_pct_of_budget.toFixed(2) + "% of budget). " + br.error_budget.note;
+
+    $("burn5m").textContent = burn(br.burn_rates.honest_5m_burn);
+    $("burn5mSub").textContent = "Raw 5m burn: " + burn(br.burn_rates.raw_5m_burn) + " — the dashboard number, before exclusions.";
+
+    $("tierBody").innerHTML = br.tiers.map(t =>
+      "<tr><td>" + t.tier + "</td><td>" + t.long_window + " + " + t.short_window + "</td>" +
+      "<td class='num'>" + burn(t.long_window_burn) + "</td><td class='num'>" + burn(t.short_window_burn) + "</td>" +
+      "<td class='num'>" + t.threshold.toFixed(1) + "×</td><td class='num'>" + burn(t.rate_held_long_window_burn) + "</td>" +
+      "<td><span class='badge " + (t.fires ? "fire" : "nofire") + "'>" + (t.fires ? "FIRES" : "no") + "</span></td></tr>" +
+      "<tr><td colspan='7' class='note'>" + t.reason + "</td></tr>"
+    ).join("");
+    $("assumptionNote").textContent = "Assumption: " + br.long_window_assumption.detail;
+  } catch (e) {
+    $("err").textContent = "Could not load scenario " + current + ": " + e.message;
+  }
+}
+loadScenarios().then(render);
+</script>
+</body>
+</html>

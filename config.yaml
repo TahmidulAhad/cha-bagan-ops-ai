@@ -1,0 +1,66 @@
+# CHA-BAGAN OPS AI — platform configuration.
+#
+# R1: "Configuration is part of the requirement." The objective, the budget
+# window, the ladder thresholds and the exclusion rules MUST live here, not
+# in constants in the code. Change a value here and the SLI, the remaining
+# budget, the burn rate and the tier decisions recompute from the same
+# stored data, without a code change and without re-ingesting telemetry.
+#
+# Durations are strings: "5m" = 5 minutes, "1h" = 1 hour, "1d" = 1 day.
+
+slo:
+  service: payments-api          # service measured at the gateway edge
+  objective: 0.999               # 99.9% — allowed error rate is 0.1%
+  budget_window_days: 30         # 30-day error budget
+  # Steady user-visible request rate. Used for the size of the 30-day
+  # budget and for extending a short fixture to a long window (see
+  # long_window_assumption below).
+  request_rate_per_second: 100
+
+exclusions:
+  # Each rule is named, on/off, and auditable. The platform shows which
+  # rule removed which requests, and the SLI recomputed without each rule.
+  canary: true             # traffic matched by an active canary route
+  mesh_rate_limited: true  # requests rejected by the mesh local rate limiter (429, x-envoy-ratelimited)
+  retried_attempts: true   # attempt_number > 1 of an already-failed request
+
+burn_rate:
+  # Multi-window multi-burn-rate ladder (R1). A tier fires ONLY when its
+  # long window AND its short window both exceed the threshold. The long
+  # window gives significance; the short window (ANDed) makes the alert
+  # reset quickly (errata P1 #6).
+  tiers:
+    - name: "Tier 1"
+      long_window: "1h"
+      short_window: "5m"
+      threshold: 14.4
+      burns_budget_in: "about 2 days"
+    - name: "Tier 2"
+      long_window: "6h"
+      short_window: "30m"
+      threshold: 6.0
+      burns_budget_in: "about 5 days"
+    - name: "Tier 3"
+      long_window: "1d"
+      short_window: "2h"
+      threshold: 3.0
+      burns_budget_in: "about 10 days"
+    - name: "Tier 4"
+      long_window: "3d"
+      short_window: "6h"
+      threshold: 1.0
+      burns_budget_in: "about 30 days"
+
+long_window_assumption:
+  # A 5-minute fixture has no long window (errata P1 #5). Long windows are
+  # computed by extending the observed window with a CLEAN prior: the same
+  # request rate, zero additional errors, all prior traffic countable.
+  # This assumption is stated here so a reviewer can disagree with it and
+  # see the consequence. The API also reports the "rate held" projection
+  # (observed error rate continued for the whole long window) beside it.
+  prior: "clean"
+  note: "Long windows assume a clean prior at the configured request rate (errata P1 #5)."
+
+page_decision:
+  # Page only when a tier's long AND short windows both exceed its threshold.
+  rule: "long_and_short"
