@@ -210,3 +210,71 @@ alerts:
     observation_window: "1h"
     recovery_window: "1h"
 
+
+agent:
+  # R15/R16: the bounded agent (Section 20 + starter/config/
+  # agent.example.yaml). These values are enforced by CODE, never by
+  # a prompt — a model output cannot change them.
+  reasoning:
+    # rules | llm | fault. "rules" is the deterministic adapter and
+    # the fallback whenever the model is unavailable; "llm" is the
+    # Gemini adapter (Google AI Studio, free tier); "fault" replays
+    # fixtures/agentic/llm-faults.json (scenario R).
+    adapter: "rules"
+    llm:
+      provider: "gemini"
+      model: "gemini-2.5-flash"
+      endpoint: "https://generativelanguage.googleapis.com/v1beta"
+      timeout_seconds: 30
+      # The API key is NEVER in this file. Set it in the environment:
+      #   GEMINI_API_KEY=...   (in a .env file on the laptop, never in git)
+      # With no key present the LLM adapter reports model_unavailable
+      # and the agent falls back to the rules adapter, saying so in
+      # the trajectory.
+
+  autonomy:
+    # L0 observe · L1 suggest · L2 act with approval · L3 act within
+    # guardrails. Default L1: the agent proposes, a human confirms.
+    default: "L1"
+    per_action:
+      retry_with_backoff: "L3"
+      refresh: "L3"
+      circuit_break_single_route: "L3"
+      open_revert_pr: "L1"
+      roll_back: "L2"
+      quarantine: "L2"
+    # kill_switch: true drops every incident to L0 within one step.
+    kill_switch: false
+
+  budgets:
+    # Per incident unless stated. Any breach stops the agent and
+    # escalates with the trajectory.
+    max_agent_steps: 12
+    max_tool_calls: 30
+    max_tokens: 60000
+    max_wall_clock_seconds: 300
+    max_identical_plans: 2
+    max_actions_per_hour: 3   # whole platform
+
+  approvals:
+    timeout_minutes: 10
+    # on_timeout is always "escalate" — an approval timeout NEVER
+    # auto-approves.
+    on_timeout: "escalate"
+
+lb:
+  # R17 Serve: two API instances behind a free local load balancer.
+  # The template config/nginx.conf is the organiser's stack/lb/
+  # nginx.conf (real nginx, used on the laptop with Docker). In this
+  # VM there is no nginx/docker, so scripts/lb.py runs a stdlib
+  # reverse-proxy stand-in with the same semantics (round-robin,
+  # active health checks, retry on the other instance) and reports
+  # mode "stand-in" honestly — never presented as real nginx.
+  mode: "stand-in"
+  listen_port: 8080
+  health_check_interval_seconds: 5
+  max_fails: 2
+  fail_timeout_seconds: 10
+  upstreams:
+    - { host: "127.0.0.1", port: 8001 }
+    - { host: "127.0.0.1", port: 8002 }
