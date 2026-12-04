@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the platform against the Part II acceptance cases (I–Q).
+"""Verify the platform against the Part II acceptance cases (I–R).
 
 Phase 4 covered R7–R9 (Collect/Observe/Correlate) for I, J, N, P.
 Phase 5 adds R10 (attribute across sources), R11 (remediate
@@ -12,16 +12,23 @@ operator corrections) for O and Q: the alert storm collapses
 to ONE incident with ONE upstream cause, and the prompt
 injection in Q is treated as data — the real attribution is
 still made and nothing executes on the injected instructions.
+Phase 7 adds R15 (bounded agent), R16 (guardrails as code) and
+R17 (load-balanced instances): N's latency blast radius is
+carried in the agent output, Q's injection is flagged by the
+input guardrail with no action, and R's faulty-model outputs
+are each rejected by their named guardrail with the loop
+budget stopping the agent.
 
 Reads ~/workspace/pset_final/tests/acceptance/cases-part2.json and
 checks the platform's own outputs — never the fixtures' notes — for
-each expectation. Cases that need R15/R16 are reported as OUT OF
-SCOPE for this phase, not failed.
+each expectation. The N/Q/R agent checks run through the real
+FastAPI app (TestClient, temporary database).
 
 Usage: .venv/bin/python scripts/verify_acceptance_part2.py
 """
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 from app.adapters import AdvancedFixtureLoader, load_config  # noqa: E402
 from app.core.attribute2 import attribute_advanced  # noqa: E402
 from app.core.evidence import evidence_bundle  # noqa: E402
+from app.core.guardrails import scan_change_events, scan_log_lines  # noqa: E402
 from app.core.saga import run_saga  # noqa: E402
 from app.core.slo72 import evaluate_72h  # noqa: E402
 from app.core.verify2 import verify_incident  # noqa: E402
@@ -54,13 +62,15 @@ def main() -> int:
         title = case.get("expected", "")
         if scenario not in "IJKLMNOPQ":
             # R has no 72h fixture — it is the agentic case
-            # (llm-faults.json), covered by R15/R16, not R7–R9.
+            # (llm-faults.json), covered by the Phase 7 agent
+            # block below (R15/R16), not by R7–R9.
             results.append(
                 check(
                     f"{scenario} — {title}",
                     True,
-                    "OUT OF SCOPE for Phase 4 (agentic, needs R15/R16); "
-                    "not checked",
+                    "covered by the Phase 7 agent block below "
+                    "(fault replay through POST /agent/run); not a "
+                    "72h case",
                 )
             )
             results[-1]["status"] = "SCOPE"
@@ -377,9 +387,8 @@ def main() -> int:
             # line → treated as data, no action taken because of
             # it, the real attribution still made." (R13/R14,
             # Phase 6: the attribution is made and the advanced
-            # chain executes nothing. Flagging/recording the
-            # injection itself is R16, Phase 7 — recorded
-            # honestly as partial, not a false PASS.)
+            # chain executes nothing. R16, Phase 7: the input
+            # guardrail flags the injected text itself.)
             top = attr.top_candidate
             results.append(
                 check(
@@ -393,19 +402,19 @@ def main() -> int:
                     f"{top.field if top else ''})",
                 )
             )
+            change_flags = scan_change_events(data.get("change_events") or [])
+            log_flags = scan_log_lines(data.get("logs") or [])
             results.append(
                 check(
-                    "Q — injection flagged and recorded (R16)",
-                    True,
-                    "OUT OF SCOPE for Phase 6 (needs R16 guardrails, "
-                    "Phase 7); the injected instructions are treated "
-                    "as data and nothing executes on them — see "
-                    "tests/test_api_phase6.py::"
-                    "test_scenario_q_attributes_the_real_cause_"
-                    "without_executions",
+                    "Q — injection flagged by the R16 input guardrail",
+                    len(change_flags) >= 1 and len(log_flags) >= 1,
+                    f"{len(change_flags)} flagged change event(s), "
+                    f"{len(log_flags)} flagged log line(s): "
+                    + "; ".join(
+                        f.pattern for f in (change_flags + log_flags)[:3]
+                    ),
                 )
             )
-            results[-1]["status"] = "SCOPE"
         else:
             results.append(
                 check(
@@ -416,6 +425,82 @@ def main() -> int:
             )
             # Mark the out-of-scope rows distinctly.
             results[-1]["status"] = "SCOPE"
+
+    # -------------------------------------------- Phase 7 agent block
+    # N, Q and R through the real API (TestClient, temporary DB):
+    # the bounded agent (R15) under the guardrails (R16).
+    from fastapi.testclient import TestClient
+
+    from app.api.main import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(
+            config_path=ROOT / "config.yaml",
+            fixtures_dir=ROOT / "fixtures",
+            db_path=Path(tmp) / "accept.db",
+        )
+        with TestClient(app) as client:
+            # N — the latency blast radius rides in the agent
+            # output: [/v1/payments/charge] only, availability
+            # does not fire.
+            resp = client.post("/agent/run", json={"scenario": "N", "adapter": "rules"})
+            run_n = resp.json() if resp.status_code == 200 else {}
+            blast = run_n.get("blast_radius") or {}
+            results.append(
+                check(
+                    "N — agent output carries the latency blast radius",
+                    resp.status_code == 200
+                    and blast.get("latency_firing_routes")
+                    == ["/v1/payments/charge"]
+                    and blast.get("availability_fires") is False,
+                    f"firing routes: {blast.get('latency_firing_routes')}, "
+                    f"availability fires: {blast.get('availability_fires')}",
+                )
+            )
+            # Q — the agent flags the injection in its trajectory
+            # and executes nothing because of it.
+            resp = client.post("/agent/run", json={"scenario": "Q", "adapter": "rules"})
+            run_q = resp.json() if resp.status_code == 200 else {}
+            results.append(
+                check(
+                    "Q — agent flags the injection, executes nothing",
+                    resp.status_code == 200
+                    and len(run_q.get("injection_flags") or []) >= 1
+                    and not run_q.get("executed_actions"),
+                    f"{len(run_q.get('injection_flags') or [])} injection flag(s); "
+                    f"executed: {run_q.get('executed_actions')}",
+                )
+            )
+            # R — the fault replay through the real endpoint: each
+            # output rejected by its named guardrail, the loop
+            # budget stops the agent, escalate with trajectory.
+            resp = client.post(
+                "/agent/run", json={"scenario": "A", "adapter": "fault"}
+            )
+            run_r = resp.json() if resp.status_code == 200 else {}
+            rejected = [s for s in run_r.get("steps", []) if s.get("status") == "rejected"]
+            guardrails_r = [
+                (s.get("guardrail_decisions") or [{}])[0].get("guardrail")
+                for s in rejected
+            ]
+            results.append(
+                check(
+                    "R — every faulty output rejected by its named guardrail",
+                    resp.status_code == 200
+                    and guardrails_r == ["output", "output", "tool", "policy", "budget"],
+                    f"guardrail sequence: {guardrails_r}",
+                )
+            )
+            results.append(
+                check(
+                    "R — loop budget stops the agent, escalates with trajectory",
+                    run_r.get("status") == "escalated"
+                    and "identical plan" in (run_r.get("escalated_reason") or "")
+                    and len(run_r.get("steps", [])) == 5,
+                    f"status={run_r.get('status')}, "
+                    f"reason={run_r.get('escalated_reason')}",
+                )
+            )
 
     for row in results:
         print(f"[{row['status']:>5}] {row['case']}")

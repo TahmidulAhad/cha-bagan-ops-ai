@@ -85,8 +85,8 @@ def _clean_window(n: int = 300, failures: int = 0) -> list[dict]:
 
 def test_health_reports_phase6(client):
     body = client.get("/health").json()
-    assert body["version"] == "0.6.0"
-    assert "Phase 6" in body["phase"]
+    assert body["version"] == "0.7.0"
+    assert "Phase 7" in body["phase"]
     assert body["status"] == "ok"
 
 
