@@ -174,3 +174,39 @@ verify:
   # what tells the two apart instead of looping the revert.
   hold_minutes: 15
 
+own_slo:
+  # R13 Meta: the platform's own SLO. Decision latency is
+  # DETECTED → attributed/declined, measured from the recorded
+  # history; availability is the share of 60-second buckets
+  # since the first heartbeat that contain a beat. The dead-man's
+  # switch fires when no heartbeat arrives within
+  # deadman_max_gap_seconds — silence is itself an alert.
+  decision_latency_p95_seconds: 300
+  heartbeat_interval_seconds: 60
+  deadman_max_gap_seconds: 180
+  availability_objective: 0.999
+  min_decision_samples: 3
+
+alerts:
+  # R13 Meta: the three Section 14B alerts (Part II makes them
+  # required, not stretch). A condition must hold for the whole
+  # observation window before the alert fires, and be absent for
+  # the whole recovery window before it clears.
+  page_burn:
+    id: "page-burn-threshold"
+    name: "Indicator crosses the page burn threshold"
+    observation_window: "1h"
+    recovery_window: "1h"
+  worker_stall:
+    id: "worker-stall-queue-age"
+    name: "Worker stalls or action queue age exceeds threshold"
+    observation_window: "5m"
+    recovery_window: "5m"
+    worker_stall_seconds: 300
+    queue_age_threshold_seconds: 600
+  self_heal_revert:
+    id: "self-heal-revert"
+    name: "A self-healing controller reverts a platform action"
+    observation_window: "1h"
+    recovery_window: "1h"
+

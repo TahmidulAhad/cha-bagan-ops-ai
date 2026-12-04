@@ -11,8 +11,11 @@ from pathlib import Path
 import yaml
 
 from ..core.config import (
+    AlertRule,
+    AlertsConfig,
     ExclusionConfig,
     LadderLevel,
+    OwnSloConfig,
     PlatformConfig,
     RemediationConfig,
     SafetyConfig,
@@ -172,6 +175,54 @@ def load_config(path: str | Path) -> PlatformConfig:
         hold_minutes=int(verify_raw.get("hold_minutes", 15)),
     )
 
+    own_raw = raw.get("own_slo", {})
+    own_slo = OwnSloConfig(
+        decision_latency_p95_seconds=int(
+            own_raw.get("decision_latency_p95_seconds", 300)
+        ),
+        heartbeat_interval_seconds=int(
+            own_raw.get("heartbeat_interval_seconds", 60)
+        ),
+        deadman_max_gap_seconds=int(
+            own_raw.get("deadman_max_gap_seconds", 180)
+        ),
+        availability_objective=float(
+            own_raw.get("availability_objective", 0.999)
+        ),
+        min_decision_samples=int(own_raw.get("min_decision_samples", 3)),
+    )
+
+    def _alert_rule(key: str, default_id: str, default_name: str) -> AlertRule:
+        item = (raw.get("alerts", {}) or {}).get(key, {}) or {}
+        return AlertRule(
+            id=str(item.get("id", default_id)),
+            name=str(item.get("name", default_name)),
+            observation_window=str(item.get("observation_window", "1h")),
+            recovery_window=str(item.get("recovery_window", "1h")),
+            worker_stall_seconds=int(item.get("worker_stall_seconds", 300)),
+            queue_age_threshold_seconds=int(
+                item.get("queue_age_threshold_seconds", 600)
+            ),
+        )
+
+    alerts = AlertsConfig(
+        page_burn=_alert_rule(
+            "page_burn",
+            "page-burn-threshold",
+            "Indicator crosses the page burn threshold",
+        ),
+        worker_stall=_alert_rule(
+            "worker_stall",
+            "worker-stall-queue-age",
+            "Worker stalls or action queue age exceeds threshold",
+        ),
+        self_heal_revert=_alert_rule(
+            "self_heal_revert",
+            "self-heal-revert",
+            "A self-healing controller reverts a platform action",
+        ),
+    )
+
     return PlatformConfig(
         slo=slo,
         exclusions=exclusions,
@@ -185,4 +236,6 @@ def load_config(path: str | Path) -> PlatformConfig:
         telemetry=telemetry,
         slo72=slo72,
         verify=verify,
+        own_slo=own_slo,
+        alerts=alerts,
     )

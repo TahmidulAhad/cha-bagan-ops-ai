@@ -166,6 +166,72 @@ class VerifyConfig:
 
 
 @dataclass(frozen=True)
+class OwnSloConfig:
+    """R13 Meta: the platform's own SLO — decision latency p95
+    and heartbeat availability, evaluated from its own recorded
+    telemetry like any other service."""
+
+    decision_latency_p95_seconds: int = 300
+    heartbeat_interval_seconds: int = 60
+    deadman_max_gap_seconds: int = 180
+    availability_objective: float = 0.999
+    min_decision_samples: int = 3
+
+
+@dataclass(frozen=True)
+class AlertRule:
+    """One Section 14B alert: a condition, an observation window
+    (the condition must hold this long before the alert fires)
+    and a recovery window (it must be absent this long before
+    the alert clears)."""
+
+    id: str
+    name: str
+    observation_window: str = "1h"
+    recovery_window: str = "1h"
+    # Worker-stall alert only: heartbeat older than this is a
+    # stalled worker; the oldest queued item older than this is
+    # a queue too old.
+    worker_stall_seconds: int = 300
+    queue_age_threshold_seconds: int = 600
+
+    @property
+    def observation_window_seconds(self) -> int:
+        return parse_duration(self.observation_window)
+
+    @property
+    def recovery_window_seconds(self) -> int:
+        return parse_duration(self.recovery_window)
+
+
+@dataclass(frozen=True)
+class AlertsConfig:
+    """The three Section 14B alerts (Part II makes them required,
+    not stretch)."""
+
+    page_burn: AlertRule = field(
+        default_factory=lambda: AlertRule(
+            id="page-burn-threshold",
+            name="Indicator crosses the page burn threshold",
+        )
+    )
+    worker_stall: AlertRule = field(
+        default_factory=lambda: AlertRule(
+            id="worker-stall-queue-age",
+            name="Worker stalls or action queue age exceeds threshold",
+            observation_window="5m",
+            recovery_window="5m",
+        )
+    )
+    self_heal_revert: AlertRule = field(
+        default_factory=lambda: AlertRule(
+            id="self-heal-revert",
+            name="A self-healing controller reverts a platform action",
+        )
+    )
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     slo: SloConfig
     exclusions: ExclusionConfig = field(default_factory=ExclusionConfig)
@@ -179,3 +245,5 @@ class PlatformConfig:
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     slo72: Slo72Config = field(default_factory=Slo72Config)
     verify: VerifyConfig = field(default_factory=VerifyConfig)
+    own_slo: OwnSloConfig = field(default_factory=OwnSloConfig)
+    alerts: AlertsConfig = field(default_factory=AlertsConfig)

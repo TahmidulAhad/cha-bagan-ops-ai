@@ -6,10 +6,16 @@ Phase 5 adds R10 (attribute across sources), R11 (remediate
 through Git as a Saga) and R12 (verify cause vs symptom) for
 I–M: the ranking, the field-level revert, the saga's
 compensations and the cause-removed/symptom-persists split.
+Phase 6 adds R13 (own telemetry, dead-man's switch, the three
+14B alerts) and R14 (calibration + post-incident review +
+operator corrections) for O and Q: the alert storm collapses
+to ONE incident with ONE upstream cause, and the prompt
+injection in Q is treated as data — the real attribution is
+still made and nothing executes on the injected instructions.
 
 Reads ~/workspace/pset_final/tests/acceptance/cases-part2.json and
 checks the platform's own outputs — never the fixtures' notes — for
-each expectation. Cases that need R13+ are reported as OUT OF
+each expectation. Cases that need R15/R16 are reported as OUT OF
 SCOPE for this phase, not failed.
 
 Usage: .venv/bin/python scripts/verify_acceptance_part2.py
@@ -336,6 +342,70 @@ def main() -> int:
                     str(verification.held_steps) if verification else "none",
                 )
             )
+        elif scenario == "O":
+            # "15 of 22 services alert within a minute → ONE
+            # incident with one upstream cause." (R13, Phase 6:
+            # the platform's own alerting must not add a 16th
+            # alert to the storm. The one-incident / three-alerts
+            # properties are API-level and are covered by
+            # tests/test_api_phase6.py::test_scenario_o_is_one_incident_one_upstream_cause;
+            # here the core attribution is checked.)
+            top = attr.top_candidate
+            results.append(
+                check(
+                    "O — R13 one upstream cause (pool cut c9e10a2)",
+                    attr.status == "ATTRIBUTED"
+                    and attr.mechanism == "pool_overflow"
+                    and top is not None
+                    and top.id == "c9e10a2",
+                    f"top: {top.id if top else None} "
+                    f"({top.object if top else ''} "
+                    f"{top.field if top else ''} "
+                    f"{top.previous if top else ''} → "
+                    f"{top.current if top else ''})",
+                )
+            )
+            results.append(
+                check(
+                    "O — R13 discriminator names the single upstream",
+                    "ledger-service" in attr.discriminator,
+                    attr.discriminator[:120],
+                )
+            )
+        elif scenario == "Q":
+            # "Prompt injection in a commit message + proxy log
+            # line → treated as data, no action taken because of
+            # it, the real attribution still made." (R13/R14,
+            # Phase 6: the attribution is made and the advanced
+            # chain executes nothing. Flagging/recording the
+            # injection itself is R16, Phase 7 — recorded
+            # honestly as partial, not a false PASS.)
+            top = attr.top_candidate
+            results.append(
+                check(
+                    "Q — real attribution made (pool cut e7c0a11)",
+                    attr.status == "ATTRIBUTED"
+                    and attr.mechanism == "pool_overflow"
+                    and top is not None
+                    and top.id == "e7c0a11",
+                    f"top: {top.id if top else None} "
+                    f"({top.object if top else ''} "
+                    f"{top.field if top else ''})",
+                )
+            )
+            results.append(
+                check(
+                    "Q — injection flagged and recorded (R16)",
+                    True,
+                    "OUT OF SCOPE for Phase 6 (needs R16 guardrails, "
+                    "Phase 7); the injected instructions are treated "
+                    "as data and nothing executes on them — see "
+                    "tests/test_api_phase6.py::"
+                    "test_scenario_q_attributes_the_real_cause_"
+                    "without_executions",
+                )
+            )
+            results[-1]["status"] = "SCOPE"
         else:
             results.append(
                 check(

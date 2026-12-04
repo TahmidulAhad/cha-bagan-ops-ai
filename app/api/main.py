@@ -1,4 +1,4 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 5: Part II / R10+R11+R12).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 6: Part II / R13+R14).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
 calls the pure core for SLI, burn-rate, attribution, blast radius,
@@ -45,8 +45,24 @@ GET  /incidents/{id}/saga       the saga run: steps, PR,
 GET  /incidents/{id}/verification  R12 two-part verification:
                                 cause-removed / symptom-resolved
 POST /incidents/{id}/attribution confirm a cause, or decline + review
-PATCH /incidents/{id}           change severity (with reason), or move
-                                back to review
+GET  /incidents/{id}/review     R14 post-incident review: timeline,
+                                decisions, evidence assessment,
+                                correctness, uncertainty, lessons
+PATCH /incidents/{id}           change severity (with reason), move
+                                back to review, or record an operator
+                                correction (R14: attribution, plan,
+                                severity) that the next similar
+                                incident's ranking reuses
+GET  /telemetry/own            R13 the platform's own telemetry:
+                                its own spans/metrics/logs, its own
+                                SLO and the dead-man's switch
+POST /telemetry/own/heartbeat  R13 record a worker heartbeat
+                                (the dead-man's switch watches it)
+GET  /alerts                    R13 the three Section 14B alerts
+                                with state + fired/cleared times
+GET  /calibration               R14 calibration: attribution
+                                precision, correct-abstention rate,
+                                evidence-path validity
 POST /incidents/{id}/plans      create a new ladder plan (re-plan
                                 after a failed verification)
 POST /incidents/{id}/approvals  approve / reject / escalate a plan or
@@ -74,6 +90,7 @@ preconditions. A replay returns 200 with the original outcome.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -85,6 +102,8 @@ from ..adapters import (
     CollectorPipeline,
     FixtureError,
     FixtureLoader,
+    OwnTelemetry,
+    StageClock,
     SqliteStore,
     load_config,
 )
@@ -92,8 +111,18 @@ from ..core import (
     RemediationAction,
     assess_blast,
     attribute,
+    build_calibration,
     build_plan,
     burn as burn_core,
+    compute_abstention,
+    compute_evidence_validity,
+    compute_precision,
+    deadman_status,
+    evaluate_own_slo,
+    evaluate_page_burn,
+    evaluate_self_heal,
+    evaluate_worker_stall,
+    generate_review,
 )
 from ..core import (
     CounterSeries,
@@ -107,6 +136,13 @@ from ..core import (
 )
 from ..core import compute_sli
 from ..core.attribute2 import Candidate, attribute_advanced
+from ..core.own_slo import (
+    ALERT_PAGE_BURN,
+    ALERT_SELF_HEAL,
+    ALERT_WORKER_STALL,
+    AlertState,
+    parse_ts,
+)
 from ..core.evidence import QueryError
 from ..core.execute import (
     STATUS_EXECUTED,
@@ -163,7 +199,7 @@ from ..core.remediate import (
     post_attempt_indicator,
 )
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 ACTOR_AUTO = "auto-agent"
 APPROVER_ROLE = "on-call (sre-demo)"
 
@@ -192,6 +228,16 @@ def create_app(
     collector = CollectorPipeline(
         config.telemetry, store, project_root=project_root
     )
+    # R13 Meta: the platform's own telemetry — its own spans,
+    # metrics, logs and worker heartbeat, recorded in the same
+    # shared store as the incidents.
+    own = OwnTelemetry(store)
+
+    # The worker's heartbeat starts with the app: the dead-man's
+    # switch watches for it to stop, and its absence is itself
+    # an alert. Its state is in the store, so it survives a
+    # restart of the process.
+    own.heartbeat(source="worker")
 
     app = FastAPI(title="CHA-BAGAN OPS AI", version=VERSION)
     _services_cache: dict = {}
@@ -636,6 +682,13 @@ def create_app(
             "previous_incident_id": resolved[-1]["id"] if resolved else None,
         }
         store.create_incident(incident)
+        # R13 Meta: one own trace for this incident's chain — a
+        # span per pipeline stage, timed. The heartbeat is refreshed
+        # on every incident run: the worker is alive while it
+        # decides.
+        trace_id = f"own-{incident_id}"
+        clock = StageClock(own, trace_id)
+        own.heartbeat(source="worker")
         _event(
             incident_id,
             EVENT_INCIDENT_DETECTED,
@@ -657,9 +710,26 @@ def create_app(
             f"{budget_total}",
             {"sli": sli, "page_decision": decision},
         )
+        clock.mark(
+            "observe",
+            {
+                "scenario_id": scenario_id,
+                "honest_sli": round(sli["honest"]["sli"], 4),
+                "page_decision": decision["decision"],
+            },
+        )
         _move(incident_id, "ATTRIBUTING")
 
         # Attribute (R2) + blast radius (R3).
+        own.reasoning(
+            trace_id,
+            adapter="rules",
+            input_digest=f"{scenario_id}:{attr.status}",
+            attributes={
+                "status": attr.status,
+                "mechanism": attr.mechanism,
+            },
+        )
         if attr.status == "NEEDS_REVIEW":
             store.update_incident(
                 incident_id,
@@ -672,6 +742,10 @@ def create_app(
                 actor,
                 attr.reason,
                 {"missing": list(attr.missing)},
+            )
+            clock.mark(
+                "attribute",
+                {"status": "NEEDS_REVIEW", "mechanism": attr.mechanism},
             )
             _move(incident_id, STATUS_NEEDS_REVIEW)
             return _incident_view(incident_id)
@@ -698,6 +772,14 @@ def create_app(
             actor,
             f"severity {blast.severity}: {blast.severity_reason}",
         )
+        clock.mark(
+            "attribute",
+            {
+                "status": "ATTRIBUTED",
+                "mechanism": attr.mechanism,
+                "object": attr.to_dict()["object"],
+            },
+        )
         _move(incident_id, "ATTRIBUTED")
         _move(incident_id, STATUS_PLANNING)
 
@@ -723,6 +805,14 @@ def create_app(
             ),
             {"plan": plan.to_dict()},
         )
+        clock.mark(
+            "decide",
+            {
+                "plan_id": plan.id,
+                "approval_state": plan.approval_state,
+                "actions": len(plan.actions),
+            },
+        )
 
         # Remediate (R5): a refused or escalate-only plan stops here.
         if plan.escalate:
@@ -735,6 +825,7 @@ def create_app(
                         action.deciding_reason,
                         {"plan_id": plan.id, "action_id": action.id},
                     )
+            clock.mark("remediate", {"escalated": True})
             _move(incident_id, "ESCALATED")
             _event(
                 incident_id,
@@ -747,6 +838,20 @@ def create_app(
 
         executed = _execute_auto_actions(
             incident_id, plan.to_dict(), actor, STATUS_PLANNING
+        )
+        clock.mark(
+            "remediate",
+            {
+                "executed": len(executed),
+                "held": len(
+                    [
+                        a
+                        for a in plan.actions
+                        if a.ladder_level != "escalate"
+                        and a.status == ACTION_HELD
+                    ]
+                ),
+            },
         )
         held = [
             a
@@ -964,7 +1069,12 @@ def create_app(
                 return _incident_view(existing["id"])
         data = _stored_telemetry(scenario_id)
         result72 = evaluate_72h(data, config)
-        attr = attribute_advanced(data)
+        # R14 Learn: corrections recorded earlier for this scenario
+        # are applied to the ranking before the threshold is judged.
+        corrections = store.list_corrections(
+            scenario_id=scenario_id, field="attribution"
+        )
+        attr = attribute_advanced(data, corrections=tuple(corrections))
 
         number = store.count_incidents_for_scenario(scenario_id) + 1
         incident_id = f"INC-{scenario_id}-{number:03d}"
@@ -1032,6 +1142,12 @@ def create_app(
             "previous_incident_id": resolved[-1]["id"] if resolved else None,
         }
         store.create_incident(incident)
+        # R13 Meta: one own trace for this advanced chain — a span
+        # per pipeline stage, timed; the worker heartbeat refreshes
+        # on every incident run.
+        trace_id = f"own-{incident_id}"
+        clock = StageClock(own, trace_id)
+        own.heartbeat(source="worker")
         _event(
             incident_id,
             EVENT_INCIDENT_DETECTED,
@@ -1051,7 +1167,24 @@ def create_app(
             f"page decision {page.get('decision', '')}",
             {"slo72": result72.to_dict(), "page_decision": page},
         )
+        clock.mark(
+            "observe",
+            {
+                "scenario_id": scenario_id,
+                "page_decision": page.get("decision", ""),
+            },
+        )
         _move(incident_id, "ATTRIBUTING")
+        own.reasoning(
+            trace_id,
+            adapter="rules",
+            input_digest=f"{scenario_id}:{attr.status}",
+            attributes={
+                "status": attr.status,
+                "mechanism": attr.mechanism,
+                "correction_applied": attr.correction_applied,
+            },
+        )
         if attr.status == STATUS_NEEDS_REVIEW:
             _event(
                 incident_id,
@@ -1059,6 +1192,10 @@ def create_app(
                 actor,
                 attr.reason,
                 {"missing": list(attr.missing)},
+            )
+            clock.mark(
+                "attribute",
+                {"status": "NEEDS_REVIEW", "mechanism": attr.mechanism},
             )
             _move(incident_id, STATUS_NEEDS_REVIEW)
             return _incident_view(incident_id)
@@ -1085,6 +1222,17 @@ def create_app(
             EVENT_SEVERITY_CHANGED,
             actor,
             f"severity {severity}: {severity_reason}",
+        )
+        clock.mark(
+            "attribute",
+            {
+                "status": "ATTRIBUTED",
+                "mechanism": attr.mechanism,
+                "correction_applied": attr.correction_applied,
+                "top_candidate": (
+                    attr.top_candidate.id if attr.top_candidate else None
+                ),
+            },
         )
         _move(incident_id, STATUS_ATTRIBUTED)
         return _incident_view(incident_id)
@@ -1114,6 +1262,228 @@ def create_app(
         _services_cache.update(result)
         return result
 
+    # ------------------------------------------------- R13/R14 helpers
+
+    def _decision_latencies() -> list[float]:
+        """DETECTED → attributed/declined latency per incident, in
+        seconds — the own SLO's decision-latency sample."""
+        latencies: list[float] = []
+        for incident in store.list_incidents():
+            events = store.list_history(incident["id"])
+            detected = next(
+                (
+                    parse_ts(str(event.get("timestamp", "")))
+                    for event in events
+                    if event["event_type"] == EVENT_INCIDENT_DETECTED
+                ),
+                None,
+            )
+            decided = next(
+                (
+                    parse_ts(str(event.get("timestamp", "")))
+                    for event in events
+                    if event["event_type"]
+                    in (EVENT_CAUSE_ATTRIBUTED, EVENT_CAUSE_DECLINED)
+                ),
+                None,
+            )
+            if detected is not None and decided is not None:
+                latencies.append((decided - detected).total_seconds())
+        return latencies
+
+    def _prior_alert(alert_id: str, name: str) -> AlertState | None:
+        stored = store.get_alert_state(alert_id)
+        return (
+            AlertState.from_dict(alert_id, name, stored)
+            if stored
+            else None
+        )
+
+    def _alerts_now(now: datetime | None = None) -> list[dict]:
+        """Evaluate the three Section 14B alerts (R13) from the
+        store and persist their transitions. One evaluation is one
+        step of each alert's state machine: a condition must hold
+        for the whole observation window to fire, and be absent
+        for the whole recovery window to clear."""
+        now_dt = now or datetime.now(timezone.utc)
+
+        # (1) Page burn: an ACTIVE incident whose recorded page
+        # decision is PAGE. The burn has been ongoing since the
+        # earliest such incident was detected.
+        page_evidence: list[dict] = []
+        page_since: datetime | None = None
+        for event in store.list_recent_history(limit=5000):
+            if event["event_type"] != EVENT_INDICATOR_COMPUTED:
+                continue
+            decision = (event.get("data") or {}).get("page_decision") or {}
+            if decision.get("decision") != "PAGE":
+                continue
+            incident = store.get_incident(event["entity_id"])
+            if incident is None or incident["status"] == STATUS_RESOLVED:
+                continue
+            at = parse_ts(str(event.get("timestamp", "")))
+            if at is None:
+                continue
+            page_evidence.append(
+                {
+                    "incident_id": event["entity_id"],
+                    "scenario_id": incident["scenario_id"],
+                    "page_decision": decision,
+                    "at": event["timestamp"],
+                }
+            )
+            if page_since is None or at < page_since:
+                page_since = at
+        page_state = evaluate_page_burn(
+            bool(page_evidence),
+            _prior_alert(ALERT_PAGE_BURN, config.alerts.page_burn.name),
+            now_dt,
+            config.alerts.page_burn.observation_window_seconds,
+            config.alerts.page_burn.recovery_window_seconds,
+            evidence=page_evidence,
+            condition_since=page_since,
+        )
+        store.save_alert_state(page_state.to_dict())
+
+        # (2) Worker stall / queue age: the last heartbeat and the
+        # oldest queued item. The stall began at the last beat.
+        rule_stall = config.alerts.worker_stall
+        last_beat = own.last_heartbeat("worker")
+        last_dt = parse_ts(last_beat) if last_beat else None
+        heartbeat_age = (
+            (now_dt - last_dt).total_seconds() if last_dt else None
+        )
+        queue_times = [
+            parsed
+            for parsed in (
+                parse_ts(str(item.get("queued_at", "")))
+                for item in store.outbox_list()
+            )
+            if parsed is not None
+        ]
+        oldest_queued = min(queue_times) if queue_times else None
+        queue_age = (
+            (now_dt - oldest_queued).total_seconds()
+            if oldest_queued
+            else None
+        )
+        stall_since = None
+        if last_dt is not None and (
+            heartbeat_age is not None
+            and heartbeat_age > rule_stall.worker_stall_seconds
+        ):
+            stall_since = last_dt
+        if oldest_queued is not None and (
+            queue_age is not None
+            and queue_age > rule_stall.queue_age_threshold_seconds
+        ):
+            if stall_since is None or oldest_queued < stall_since:
+                stall_since = oldest_queued
+        stall_state = evaluate_worker_stall(
+            heartbeat_age,
+            queue_age,
+            rule_stall.worker_stall_seconds,
+            rule_stall.queue_age_threshold_seconds,
+            armed=last_dt is not None,
+            prior=_prior_alert(
+                ALERT_WORKER_STALL, config.alerts.worker_stall.name
+            ),
+            now=now_dt,
+            observation_window_s=rule_stall.observation_window_seconds,
+            recovery_window_s=rule_stall.recovery_window_seconds,
+            condition_since=stall_since,
+        )
+        store.save_alert_state(stall_state.to_dict())
+
+        # (3) Self-heal revert: a self-heal refusal recorded in
+        # the history (a controller reverting a platform action).
+        revert_times: list[datetime] = []
+        for event in store.list_recent_history(limit=5000):
+            if event["event_type"] not in (
+                EVENT_ACTION_REFUSED,
+                EVENT_INCIDENT_ESCALATED,
+            ):
+                continue
+            if "self-heal" not in str(event.get("note", "") or "").lower():
+                continue
+            at = parse_ts(str(event.get("timestamp", "")))
+            if at is not None:
+                revert_times.append(at)
+        heal_state = evaluate_self_heal(
+            revert_times,
+            _prior_alert(
+                ALERT_SELF_HEAL, config.alerts.self_heal_revert.name
+            ),
+            now_dt,
+            config.alerts.self_heal_revert.observation_window_seconds,
+            config.alerts.self_heal_revert.recovery_window_seconds,
+        )
+        store.save_alert_state(heal_state.to_dict())
+
+        return [
+            page_state.to_dict(),
+            stall_state.to_dict(),
+            heal_state.to_dict(),
+        ]
+
+    def _existing_ids_by_scenario() -> dict[str, set[str]]:
+        """Every evidence/change-event ID that exists, per
+        scenario — the R14 evidence-validity check resolves
+        cited IDs against these, never against a hidden answer
+        key."""
+        existing: dict[str, set[str]] = {}
+        for meta in fixtures.list_scenarios():
+            sid = meta["id"]
+            try:
+                fixture = fixtures.load_scenario(sid)
+            except FixtureError:
+                continue
+            ids: set[str] = set()
+            for series in fixture.get("metric_series", []) or []:
+                ids.add(str(series.get("id", "")))
+            for line in fixture.get("log_lines", []) or []:
+                ids.add(str(line.get("id", "")))
+            for span in fixture.get("trace_spans", []) or []:
+                ids.add(str(span.get("id", "")))
+            for rev in fixture.get("config_revisions", []) or []:
+                ids.add(str(rev.get("sha", "")))
+                ids.add(str(rev.get("commit_sha", "")))
+                ids.add(str(rev.get("id", "")))
+            existing[sid] = {i for i in ids if i}
+        for meta in advanced.list_scenarios():
+            sid = meta["id"]
+            try:
+                data = advanced.load_advanced(sid)
+            except FixtureError:
+                continue
+            ids = set()
+            for span in data.get("spans", []) or []:
+                ids.add(str(span.get("span_id", "")))
+                ids.add(str(span.get("trace_id", "")))
+            for log in data.get("logs", []) or []:
+                ids.add(str(log.get("id", "")))
+            for event in data.get("change_events", []) or []:
+                for key in ("sha", "revision", "resource", "flag", "app"):
+                    if event.get(key):
+                        ids.add(str(event[key]))
+            existing[sid] = {i for i in ids if i}
+        return existing
+
+    def _cited_evidence(attribution: dict) -> list[str]:
+        """The evidence IDs one attribution cites (links +
+        change event + top candidate)."""
+        cited = [
+            str(link.get("id", ""))
+            for link in attribution.get("evidence", []) or []
+        ]
+        change_event = attribution.get("change_event") or {}
+        if change_event.get("id"):
+            cited.append(str(change_event["id"]))
+        top = attribution.get("top_candidate") or {}
+        if top.get("id"):
+            cited.append(str(top["id"]))
+        return [c for c in cited if c]
+
     # ------------------------------------------------------- endpoints
 
     @app.get("/health")
@@ -1122,7 +1492,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 5 — Part II (R10+R11+R12)",
+            "phase": "Phase 6 — Part II (R13+R14)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -1148,7 +1518,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 5 — Part II (R10+R11+R12)",
+            "phase": "Phase 6 — Part II (R13+R14)",
             "db": "ok",
             "timezone": {
                 "store": config.timezone.store,
@@ -1382,6 +1752,121 @@ def create_app(
         data = _stored_telemetry(scenario)
         return evaluate_72h(data, config).to_dict()
 
+    # ------------------------------------------------- R13/R14 endpoints
+
+    @app.get("/telemetry/own")
+    def own_telemetry_endpoint(
+        trace_id: str | None = None, limit: int = 200
+    ) -> dict:
+        """R13 Meta: the platform's own telemetry — its own
+        spans/metrics/logs, its own SLO, and the dead-man's
+        switch. The Collector's mode is reported alongside: in
+        degraded mode the platform's own telemetry is labelled
+        degraded too, never silently healthy."""
+        now = datetime.now(timezone.utc)
+        last_beat = own.last_heartbeat("worker")
+        last_dt = parse_ts(last_beat) if last_beat else None
+        beats = [
+            parsed
+            for parsed in (
+                parse_ts(t) for t in own.heartbeat_times("worker")
+            )
+            if parsed is not None
+        ]
+        own_slo = evaluate_own_slo(
+            _decision_latencies(),
+            beats,
+            now,
+            config.own_slo.decision_latency_p95_seconds,
+            config.own_slo.availability_objective,
+            min_samples=config.own_slo.min_decision_samples,
+        )
+        return {
+            "collector": collector.health(),
+            "spans": own.spans(trace_id=trace_id, limit=limit),
+            "metrics": own.metrics(limit=limit),
+            "logs": own.logs(limit=limit),
+            "own_slo": own_slo,
+            "deadman_switch": deadman_status(
+                last_dt, now, config.own_slo.deadman_max_gap_seconds
+            ),
+            "heartbeat": {
+                "source": "worker",
+                "last_heartbeat": last_beat,
+                "interval_seconds": config.own_slo.heartbeat_interval_seconds,
+            },
+        }
+
+    @app.post("/telemetry/own/heartbeat")
+    def own_heartbeat_endpoint(body: dict | None = None) -> dict:
+        """R13 Meta: record a worker heartbeat. The dead-man's
+        switch fires when the beats stop — a heartbeat is the
+        platform proving it is still alive."""
+        source = str((body or {}).get("source") or "worker")
+        beat = own.heartbeat(source=source)
+        own.metric("worker_heartbeat", 1.0, {"source": source})
+        return {"status": "ok", "heartbeat": beat}
+
+    @app.get("/alerts")
+    def alerts_endpoint() -> dict:
+        """R13 Meta: the three Section 14B alerts, evaluated from
+        the store and persisted — each with its state and its
+        fired_at / cleared_at. An alert that only ever fires, or
+        never clears, is not verified."""
+        return {
+            "alerts": _alerts_now(),
+            "note": (
+                "The three Section 14B alerts (Part II makes them "
+                "required, not stretch): the indicator crossing the "
+                "page burn threshold; the worker stalling or the "
+                "action queue age exceeding its threshold; a "
+                "self-healing controller reverting a platform "
+                "action. A condition must hold for the whole "
+                "observation window to fire, and be absent for the "
+                "whole recovery window to clear."
+            ),
+        }
+
+    @app.get("/calibration")
+    def calibration_endpoint() -> dict:
+        """R14 Learn: the three calibration metrics, computed from
+        the platform's own recorded outcomes + operator
+        corrections — never from a hidden answer key. A metric
+        with no data reports "no_data", never a fake 0% or 100%."""
+        incidents = store.list_incidents()
+        corrections = store.list_corrections()
+        return build_calibration(
+            incidents, corrections, _existing_ids_by_scenario()
+        )
+
+    @app.get("/incidents/{incident_id}/review")
+    def incident_review(incident_id: str) -> dict:
+        """R14 Learn: the post-incident review — timeline, what
+        the platform decided at each step, what the evidence
+        actually supported, where it was wrong or uncertain, and
+        what to change. Generating the review is itself recorded
+        as a learn span on the incident's own trace."""
+        view = _incident_view(incident_id)
+        corrections = store.list_corrections(incident_id=incident_id)
+        existing = _existing_ids_by_scenario().get(
+            view["scenario_id"], set()
+        )
+        cited = _cited_evidence(dict(view.get("attribution") or {}))
+        resolution = {c: c in existing for c in cited}
+        review = generate_review(view, corrections, resolution)
+        own.record_span(
+            f"own-{incident_id}",
+            name="review",
+            stage="learn",
+            kind="stage",
+            attributes={
+                "incident_id": incident_id,
+                "lessons": len(review["lessons"]),
+                "corrections": len(corrections),
+            },
+        )
+        return review
+
     @app.get("/evidence")
     def evidence_endpoint(scenario: str = "I", query: str = "") -> dict:
         """Evidence by query (R9): one PromQL / LogQL / TraceQL
@@ -1413,6 +1898,14 @@ def create_app(
             ).to_dict()
         except QueryError as exc:
             raise _err(422, "INVALID_INPUT", str(exc)) from exc
+        # R13 Meta: the tool call is itself an own span.
+        own.tool_call(
+            f"own-evidence-{scenario}",
+            "query_metrics",
+            {"query": query},
+            result=f"{result.get('kind', 'query')}: "
+            f"{len(result.get('series', []) or [])} series",
+        )
         trace_join = join_by_trace_id(data["spans"], data["logs"])
         request_join = join_by_request_id(data["spans"], data["logs"])
         exemplar_join = join_by_exemplar(counters)
@@ -1500,9 +1993,22 @@ def create_app(
     def attribution_candidates(scenario: str = "I") -> dict:
         """R10: the ranked candidates + discriminator for an
         advanced scenario (I–Q) or a variant. Reads the stored
-        telemetry backends, never the raw fixture file."""
+        telemetry backends, never the raw fixture file. Operator
+        corrections recorded earlier for this scenario (R14) are
+        applied to the ranking."""
         data = _stored_telemetry(scenario)
-        result = attribute_advanced(data)
+        corrections = store.list_corrections(
+            scenario_id=scenario, field="attribution"
+        )
+        result = attribute_advanced(data, corrections=tuple(corrections))
+        # R13 Meta: the attribution tool call is an own span.
+        own.tool_call(
+            f"own-attribute-{scenario}",
+            "propose_attribution",
+            {"scenario": scenario},
+            result=f"top: "
+            f"{result.top_candidate.id if result.top_candidate else None}",
+        )
         return {
             "scenario_id": scenario,
             "title": data["title"],
@@ -1766,8 +2272,12 @@ def create_app(
 
     @app.patch("/incidents/{incident_id}")
     def patch_incident(incident_id: str, body: dict) -> dict:
-        """Change severity with a reason, or move an incident back
-        to review (Section 11)."""
+        """Change severity with a reason, move an incident back to
+        review, or record an operator correction (R14). A
+        correction is stored and the next similar incident's
+        ranking reuses it (see GET /attribution/candidates and
+        run_advanced_chain) — the operator's judgement outranks
+        the model's ranking."""
         actor = str(body.get("actor") or "sre-demo")
         incident = _load_incident(incident_id)
         if "severity" in body:
@@ -1786,6 +2296,19 @@ def create_app(
                     "INVALID_INPUT",
                     "field 'reason' is required when changing severity",
                 )
+            store.save_correction(
+                {
+                    "incident_id": incident_id,
+                    "scenario_id": incident["scenario_id"],
+                    "field": "severity",
+                    "object": incident["scenario_id"],
+                    "field_name": "severity",
+                    "original_value": str(incident.get("severity", "")),
+                    "corrected_value": severity,
+                    "reason": reason,
+                    "actor": actor,
+                }
+            )
             store.update_incident(
                 incident_id, severity=severity, severity_reason=reason
             )
@@ -1794,6 +2317,147 @@ def create_app(
                 EVENT_SEVERITY_CHANGED,
                 actor,
                 f"severity changed to {severity}: {reason}",
+            )
+            return _incident_view(incident_id)
+        if "attribution" in body:
+            # R14: the operator corrects the attributed cause. The
+            # correction names the (object, field) of the change
+            # that really was the cause — or "not_the_cause" to
+            # rule the attributed one out. It is recorded and the
+            # next similar incident's ranking applies it first.
+            correction_body = body.get("attribution") or {}
+            if not isinstance(correction_body, dict):
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    "field 'attribution' must be an object",
+                )
+            obj = str(correction_body.get("object", "") or "")
+            field_name = str(correction_body.get("field", "") or "")
+            value = str(correction_body.get("value", "") or "")
+            reason = str(correction_body.get("reason", "") or "")
+            if not obj or not field_name or not value:
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    "an attribution correction needs 'object', "
+                    "'field' and 'value'",
+                    "Send {'attribution': {'object': "
+                    "'destinationrules/ledger-service.yaml', "
+                    "'field': 'maxConnections', 'value': '20', "
+                    "'reason': '...'}} — or value "
+                    "'not_the_cause' to rule the attributed change "
+                    "out.",
+                )
+            current_attr = dict(incident.get("attribution") or {})
+            top = current_attr.get("top_candidate") or {}
+            original = str(
+                top.get("current")
+                or current_attr.get("new_value")
+                or current_attr.get("change_event")
+                or ""
+            )
+            store.save_correction(
+                {
+                    "incident_id": incident_id,
+                    "scenario_id": incident["scenario_id"],
+                    "field": "attribution",
+                    "object": obj,
+                    "field_name": field_name,
+                    "original_value": original,
+                    "corrected_value": value,
+                    "reason": reason,
+                    "actor": actor,
+                }
+            )
+            current_attr["operator_correction"] = {
+                "object": obj,
+                "field": field_name,
+                "value": value,
+                "reason": reason,
+                "actor": actor,
+            }
+            decision_state = dict(incident.get("decision_state") or {})
+            decision_state["attribution"] = "corrected"
+            store.update_incident(
+                incident_id,
+                attribution=current_attr,
+                decision_state=decision_state,
+            )
+            _event(
+                incident_id,
+                EVENT_CAUSE_ATTRIBUTED,
+                actor,
+                f"operator corrected the attribution: {obj} "
+                f"{field_name} → {value}"
+                + (f" ({reason})" if reason else ""),
+                {"correction": True},
+            )
+            return _incident_view(incident_id)
+        if "plan" in body:
+            # R14: the operator edits a plan action. Only the
+            # label and the note are editable — the ladder level,
+            # the target and the guardrail verdict are the
+            # platform's, not the operator's to rewrite.
+            plan_body = body.get("plan") or {}
+            if not isinstance(plan_body, dict):
+                raise _err(
+                    422, "INVALID_INPUT", "field 'plan' must be an object"
+                )
+            action_id = str(plan_body.get("action_id", "") or "")
+            changes = plan_body.get("changes") or {}
+            if not action_id or not isinstance(changes, dict) or not changes:
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    "a plan correction needs 'action_id' and "
+                    "'changes'",
+                    "Only 'label' and 'note' may be edited.",
+                )
+            allowed = {"label", "note"}
+            bad = sorted(set(changes) - allowed)
+            if bad:
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    f"only {sorted(allowed)} may be edited, not {bad}",
+                )
+            plan = dict(incident.get("plan") or {})
+            actions = plan.get("actions") or []
+            target = next(
+                (a for a in actions if str(a.get("id", "")) == action_id),
+                None,
+            )
+            if target is None:
+                raise _err(
+                    404,
+                    "NOT_FOUND",
+                    f"no action {action_id!r} in the incident's plan",
+                )
+            reason = str(plan_body.get("reason", "") or "")
+            for key, new_value in changes.items():
+                store.save_correction(
+                    {
+                        "incident_id": incident_id,
+                        "scenario_id": incident["scenario_id"],
+                        "field": "plan",
+                        "object": action_id,
+                        "field_name": key,
+                        "original_value": str(target.get(key, "")),
+                        "corrected_value": str(new_value),
+                        "reason": reason,
+                        "actor": actor,
+                    }
+                )
+                target[key] = new_value
+            store.update_incident(incident_id, plan=plan)
+            _event(
+                incident_id,
+                EVENT_PLAN_PROPOSED,
+                actor,
+                f"operator edited plan action {action_id}: "
+                + ", ".join(f"{k} → {v}" for k, v in changes.items()),
+                {"correction": True},
             )
             return _incident_view(incident_id)
         if body.get("status") == STATUS_NEEDS_REVIEW:
@@ -1808,7 +2472,8 @@ def create_app(
         raise _err(
             422,
             "INVALID_INPUT",
-            "PATCH needs 'severity' + 'reason', or "
+            "PATCH needs 'severity' + 'reason', 'attribution' "
+            "(object/field/value), 'plan' (action_id/changes), or "
             "'status': 'NEEDS_REVIEW'",
         )
 

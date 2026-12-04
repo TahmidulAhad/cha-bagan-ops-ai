@@ -219,6 +219,40 @@
     </p>
     <div id="sagaBox"><div class="sub">No saga yet — create the incident, then open the revert PR.</div></div>
     <div id="verifyBox" style="margin-top:10px;"></div>
+    <h2 style="margin-top:16px;">Part II — Meta · Learn (R13–R14)</h2>
+    <div class="sub">The platform observes itself: its own OTel traces, metrics and logs, its own SLO and a dead-man's switch — and it learns from its own history. Calibration is computed from recorded outcomes + operator corrections, never from a hidden answer key; a metric with no data reports "no data", never a fake 0% or 100%.</div>
+    <h2 style="margin-top:16px;">Own telemetry (R13) — the platform's own spans, SLO and dead-man's switch</h2>
+    <p>
+      <button onclick="heartbeat()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Send worker heartbeat</button>
+      <button onclick="loadMeta()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Refresh</button>
+      <span class="sub" id="ownSloLine">—</span>
+    </p>
+    <table>
+      <thead><tr><th>Own SLO</th><th>Value</th><th>Status</th></tr></thead>
+      <tbody id="ownSloBody"></tbody>
+    </table>
+    <p class="note" id="deadmanLine"></p>
+    <table style="margin-top:10px;">
+      <thead><tr><th>Trace</th><th>Span</th><th>Stage</th><th>Kind</th><th>Duration</th></tr></thead>
+      <tbody id="ownSpanBody"></tbody>
+    </table>
+    <h2 style="margin-top:16px;">The three 14B alerts (R13)</h2>
+    <table>
+      <thead><tr><th>Alert</th><th>State</th><th>Fired at</th><th>Cleared at</th><th>Detail</th></tr></thead>
+      <tbody id="alertBody"></tbody>
+    </table>
+    <h2 style="margin-top:16px;">Calibration (R14) — how often the platform was right</h2>
+    <table>
+      <thead><tr><th>Metric</th><th>Value</th><th>Detail</th></tr></thead>
+      <tbody id="calibBody"></tbody>
+    </table>
+    <p class="note" id="calibSummary"></p>
+    <h2 style="margin-top:16px;">Post-incident review (R14)</h2>
+    <p>
+      <button onclick="loadReview()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Review the current incident</button>
+      <span class="sub" id="reviewStatus">—</span>
+    </p>
+    <div id="reviewBox"><div class="sub">No review loaded — create an incident, then review it.</div></div>
   </div>
 </main>
 <script>
@@ -565,7 +599,58 @@ async function recoverAdvanced() {
   await renderAdvanced();
 }
 
+async function heartbeat() {
+  await fetch("/telemetry/own/heartbeat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: "worker" }) });
+  await loadMeta();
+}
+
+async function loadMeta() {
+  try {
+    const [own, alerts, calib] = await Promise.all([
+      fetch("/telemetry/own").then(r => r.json()),
+      fetch("/alerts").then(r => r.json()),
+      fetch("/calibration").then(r => r.json()),
+    ]);
+    const slo = own.own_slo;
+    $("ownSloLine").textContent = "Own SLO: " + slo.status + (own.collector && own.collector.degraded ? " · Collector degraded (own telemetry labelled degraded)" : "");
+    $("ownSloBody").innerHTML =
+      "<tr><td>Decision latency p95</td><td>" + (slo.decision_latency.p95_seconds === null ? "—" : slo.decision_latency.p95_seconds.toFixed(2) + "s (threshold " + slo.decision_latency.threshold_seconds + "s)") + "</td><td>" + slo.decision_latency.status + " · " + slo.decision_latency.samples + " samples</td></tr>" +
+      "<tr><td>Heartbeat availability</td><td>" + (slo.availability.availability === null ? "—" : pct(slo.availability.availability, 1) + " (objective " + pct(slo.availability.objective, 1) + ")") + "</td><td>" + slo.availability.status + " · " + slo.availability.buckets_with_heartbeat + "/" + slo.availability.buckets + " buckets</td></tr>";
+    const dm = own.deadman_switch;
+    $("deadmanLine").textContent = "Dead-man's switch: " + dm.state + " — " + dm.detail;
+    $("ownSpanBody").innerHTML = (own.spans || []).slice(0, 20).map(s =>
+      "<tr><td>" + esc(s.trace_id) + "</td><td>" + esc(s.name) + "</td><td>" + esc(s.stage) + "</td><td>" + esc(s.kind) + "</td><td>" + (s.duration_ms === null ? "—" : s.duration_ms.toFixed(1) + " ms") + "</td></tr>"
+    ).join("") || '<tr><td colspan="5" class="sub">No own spans yet — run an incident.</td></tr>';
+    $("alertBody").innerHTML = alerts.alerts.map(a =>
+      "<tr><td>" + esc(a.name) + "</td><td><span class=\"badge " + (a.state === "firing" ? "page" : "nofire") + "\">" + a.state + "</span></td><td>" + (a.fired_at || "—") + "</td><td>" + (a.cleared_at || "—") + "</td><td>" + esc(a.detail || "") + "</td></tr>"
+    ).join("");
+    const fmt = m => m.status === "no_data" ? "no data" : (m.precision !== undefined ? pct(m.precision) : m.correct_abstention_rate !== undefined ? pct(m.correct_abstention_rate) : pct(m.validity));
+    $("calibBody").innerHTML =
+      "<tr><td>Attribution precision</td><td>" + fmt(calib.attribution_precision) + "</td><td>" + esc(calib.attribution_precision.detail) + "</td></tr>" +
+      "<tr><td>Correct-abstention rate</td><td>" + fmt(calib.correct_abstention_rate) + "</td><td>" + esc(calib.correct_abstention_rate.detail) + "</td></tr>" +
+      "<tr><td>Evidence-path validity</td><td>" + fmt(calib.evidence_path_validity) + "</td><td>" + esc(calib.evidence_path_validity.detail) + "</td></tr>";
+    $("calibSummary").textContent = calib.summary;
+  } catch (e) { $("ownSloLine").textContent = "meta load failed: " + e.message; }
+}
+
+async function loadReview() {
+  const id = currentIncident ? currentIncident.id : (advIncidentId || null);
+  if (!id) { $("reviewStatus").textContent = "No current incident — create one first."; return; }
+  const r = await fetch("/incidents/" + id + "/review");
+  if (!r.ok) { $("reviewStatus").textContent = "Review failed: " + r.status; return; }
+  const v = await r.json();
+  $("reviewStatus").textContent = "Review for " + v.incident_id + " · " + v.status + " · " + v.severity;
+  $("reviewBox").innerHTML =
+    '<h2 style="margin:10px 0;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Timeline</h2>' +
+    "<table><thead><tr><th>Time</th><th>Event</th><th>Note</th></tr></thead><tbody>" +
+    v.timeline.map(t => "<tr><td>" + esc(t.time) + "</td><td>" + esc(t.event) + "</td><td>" + esc(t.note) + "</td></tr>").join("") + "</tbody></table>" +
+    '<h2 style="margin:10px 0;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">What the evidence supported</h2><p class="note">' + esc(v.evidence_assessment.detail) + '</p>' +
+    (v.uncertainty.length ? '<h2 style="margin:10px 0;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Uncertainty</h2><p class="note">' + v.uncertainty.map(esc).join("<br>") + '</p>' : "") +
+    '<h2 style="margin:10px 0;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Lessons</h2><p class="note">' + v.lessons.map(esc).join("<br>") + '</p>';
+}
+
 loadAdvScenarios().then(renderAdvanced);
+loadMeta();
 </script>
 </body>
 </html>

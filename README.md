@@ -1,9 +1,10 @@
 # CHA-BAGAN OPS AI — agentic incident commander for Kolapata Pay
 
-**Phase 4 done: Part II first chunk (R7+R8+R9)** — OTel Collector
-(stand-in, see ADR-004), 72h SLO evaluation, evidence correlation.
-Part I (Sections 1–16 + Appendices A–D) is complete: R1–R6,
-scenarios A–H. Next: R10–R12.
+**Phase 6 done: Part II third chunk (R13+R14)** — own telemetry,
+dead-man's switch, the three 14B alerts, calibration + post-incident
+review + operator corrections reused. Part I (Sections 1–16 +
+Appendices A–D) is complete: R1–R6, scenarios A–H. Part II so far:
+R7–R14, scenarios I–Q. Next: R15–R17.
 
 Team Tectonic · AI Builders Hackathon final, MU CSE Fest 2026, Sylhet.
 24-hour build; local execution. The problem statement is
@@ -55,7 +56,12 @@ Or: `./run.sh` (creates the venv and installs deps on first run).
 | `GET /incidents` | list incidents (?status, ?severity, ?scenario) |
 | `GET /incidents/{id}` | indicator, attribution, evidence, blast radius, plan, history |
 | `POST /incidents/{id}/attribution` | confirm a cause, or decline and request review |
-| `PATCH /incidents/{id}` | change severity with a reason, or move back to review |
+| `PATCH /incidents/{id}` | change severity with a reason, move back to review, or record an operator correction (R14: `attribution` {object, field, value, reason} — or `not_the_cause` to rule out — and `plan` {action_id, changes: label/note only}) that the next similar incident's ranking reuses |
+| `GET /incidents/{id}/review` | R14: post-incident review — timeline, decisions, evidence assessment, correctness, uncertainty, lessons |
+| `GET /telemetry/own` | R13: the platform's own spans/metrics/logs, its own SLO, the dead-man's switch, Collector mode |
+| `POST /telemetry/own/heartbeat` | R13: record a worker heartbeat (the dead-man's switch watches it) |
+| `GET /alerts` | R13: the three Section 14B alerts with state + fired/cleared times |
+| `GET /calibration` | R14: attribution precision, correct-abstention rate, evidence-path validity — computed from recorded outcomes + operator corrections, never a hidden answer key |
 | `POST /incidents/{id}/plans` | create a new ladder plan (re-plan after a failed verification; tried actions are never re-proposed) |
 | `POST /incidents/{id}/approvals` | approve / reject / escalate a plan or a single action (alias: `/approve`) |
 | `GET /telemetry/status` | R7: Collector mode (stand-in/real), pipeline stages, degraded flag, outbox depth, stored counts |
@@ -245,8 +251,8 @@ loader validates the columns and fails loudly on a malformed file.
 
 Verified live: `scripts/verify_acceptance_part2.py` checks the
 platform against `pset_final/tests/acceptance/cases-part2.json` —
-**30/30 pass** (I–M covered by R7–R12; N, P by R7–R9; O, Q need
-R13+; R needs R15/R16).
+**32/32 pass** (I–M covered by R7–R12; N, P by R7–R9; O, Q by
+R13/R14; R needs R15/R16).
 
 ## Phase 5 — Part II second chunk (R10+R11+R12)
 
@@ -300,13 +306,57 @@ refused (409). `POST /incidents {"scenario": "I"}` → revert PR
 open → approve → `awaiting_sync` → advance with
 `simulate: {"sync_confirmed": true}` → `awaiting_verification`.
 
+## Phase 6 — Part II third chunk (R13+R14)
+
+- **R13 Own telemetry** (`app/core/own_slo.py` +
+  `app/adapters/own_telemetry.py`): the platform emits its own
+  OTel-shaped traces/metrics/logs — one span per pipeline stage
+  per incident (trace `own-<incident_id>`), one span per typed-tool
+  call, one span per reasoning step naming the adapter actually
+  used (`rules` until R15 wires the LLM adapter). Its **own SLO**
+  (decision latency p95 + heartbeat availability) is evaluated like
+  any other service, with sample counts beside every number. The
+  **dead-man's switch** fires when no worker heartbeat arrives
+  within 180s; before the first heartbeat it is `no_data` —
+  unarmed, not firing. The **three Section 14B alerts** fire and
+  clear with `fired_at` / `cleared_at` recorded: (1) page burn —
+  an active incident whose page decision is PAGE, observed for the
+  1h window; (2) worker stall / queue age — heartbeat older than
+  300s or oldest queued item older than 600s, 5m window; (3)
+  self-heal revert — a revert is an *event*, so the 1h observation
+  window is the lookback: a revert inside it fires on observation
+  (a hold requirement would make it unfireable). See ADR-006.
+- **R14 Calibration & learning** (`app/core/calibration.py`):
+  **attribution precision** (confirmed vs wrong, over adjudicated
+  attributions only — unjudged is "unadjudicated", never silently
+  right), **correct-abstention rate** (declines that were right to
+  decline), **evidence-path validity** (every cited evidence ID
+  exists and resolves — an invented ID scores zero). All three are
+  computed from recorded outcomes + operator corrections, never a
+  hidden answer key; no data reports `no_data`, never a fake 0% or
+  100%. The **post-incident review** (`GET /incidents/{id}/review`)
+  gives timeline, decisions, evidence assessment, correctness,
+  uncertainty and lessons. **Operator corrections** via
+  `PATCH /incidents/{id}` are recorded and the next similar
+  incident's ranking applies them first — `not_the_cause` rules a
+  candidate out, any other correction promotes it to the top with a
+  `correction` score; only a plan action's label/note are editable.
+
+Verified live: `POST /incidents {"scenario": "O"}` → ONE incident,
+one upstream cause (pool_overflow, c9e10a2), exactly the three 14B
+alerts — the platform's own alerting adds no 16th alert to the
+storm. `POST /incidents {"scenario": "Q"}` → real attribution
+(pool_overflow, e7c0a11), no executions — the injected instructions
+are treated as data. Flagging/recording the injection itself is R16
+(Phase 7).
+
 ## Tests
 
 ```bash
 .venv/bin/pytest -v
 ```
 
-140 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
+233 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
 config-driven recomputation, idempotent reload, drop-in loader, API,
 attribution per scenario (A–H + three decline cases), blast radius +
 severity (incl. B-not-SEV-1, E-pod-named-SEV-2, D amplification 2.78x /
@@ -333,7 +383,18 @@ compensation on a mid-saga failure, M end-to-end), R12
 (cause-removed/symptom-persists + held shedding step, hold
 pending, clean-window verified, flux re-apply caught), and the
 Phase 5 API chain (candidates, advanced incidents, saga flow,
-M full flow + closure refused).**
+M full flow + closure refused) — plus 52 Phase 6 tests: R13
+(three 14B alerts fire + clear with a fake clock and over HTTP,
+dead-man's switch fires when the heartbeat stops, own SLO
+p95/availability + no-data, one span per pipeline stage, tool-call
+and reasoning spans naming the adapter), R14 (calibration math
+incl. a wrong attribution lowering precision, review completeness
+for a closed incident, operator correction promoting / ruling out
+a candidate and changing a later ranking, PATCH validation), and
+the Phase 6 API chain (O one incident / one upstream cause, Q
+real attribution with no executions, page-burn / worker-stall /
+self-heal fire + clear over HTTP, calibration endpoint, review
+endpoint, UI serving the R13/R14 section).**
 
 ## Config
 
@@ -344,13 +405,13 @@ and tier decisions recompute from the same stored data.
 
 ## What is NOT here yet (next steps)
 
-- **Part II continued (R13–R17):** platform self-telemetry +
-  dead-man's switch (R13), calibration + post-incident review
-  (R14), bounded agent loop + guardrails as code (R15/R16), two
-  API instances + load balancer (R17). Scenarios N–R are still
-  open: N (latency SLI — R8 done, blast radius pending), O (alert
-  storm → one incident), P (blind spot — R9 done, R10 decline
-  pending), Q (prompt injection — R16), R (faulty model — R15/R16).
+- **Part II continued (R15–R17):** bounded agent loop + LLM
+  Reasoning adapter (Gemini via Google AI Studio, free tier — key
+  not yet provided) + guardrails as code (R15/R16), two API
+  instances + load balancer (R17). Scenarios N–R are still open:
+  N (latency SLI — R8 done, blast radius pending), R (faulty
+  model — R15/R16). O and Q are covered by R13/R14 (Q's injection
+  flagging itself is R16, Phase 7).
 
 ## Honest limitations
 

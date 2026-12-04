@@ -304,6 +304,7 @@ class Candidate:
     total: float = 0.0
     status: str = "ranked"  # ranked | ruled_out | mitigation | revert_record
     ruled_out_reason: str = ""
+    note: str = ""  # free-form note, e.g. an operator correction applied
 
     def to_dict(self) -> dict:
         return {
@@ -328,6 +329,7 @@ class Candidate:
             "total": self.total,
             "status": self.status,
             "ruled_out_reason": self.ruled_out_reason,
+            "note": self.note,
         }
 
 
@@ -852,6 +854,7 @@ class AdvancedAttribution:
     metric_gaps: list[dict] = field(default_factory=list)
     reason: str = ""
     missing: tuple[str, ...] = ()
+    correction_applied: bool = False  # an operator correction changed this ranking
 
     def to_dict(self) -> dict:
         return {
@@ -873,6 +876,7 @@ class AdvancedAttribution:
             "metric_gaps": list(self.metric_gaps),
             "reason": self.reason,
             "missing": list(self.missing),
+            "correction_applied": self.correction_applied,
         }
 
 
@@ -951,16 +955,82 @@ def _discriminator(
     return base
 
 
-def attribute_advanced(data: dict) -> AdvancedAttribution:
+def apply_operator_corrections(
+    candidates: list[Candidate],
+    corrections: list[dict],
+) -> list[Candidate]:
+    """R14 Learn: apply operator corrections to a ranked candidate
+    list, re-sorting afterwards. The operator is authoritative —
+    the model's ranking serves the decision, the operator's
+    judgement outranks it.
+
+    * A correction whose ``corrected_value`` is "not_the_cause"
+      rules the candidate out entirely (reason recorded).
+    * Any other correction for a candidate's (object, field_name)
+      makes that candidate the top-ranked one: its total is set
+      one point above the previous best and a "correction" score
+      of 1.0 is recorded, with a note naming the correction.
+    * Corrections for other objects/fields are ignored — they do
+      not change this ranking."""
+    ruled_out: dict[tuple[str, str], dict] = {}
+    corrected: dict[tuple[str, str], dict] = {}
+    for correction in corrections:
+        if correction.get("field") != "attribution":
+            continue
+        key = (str(correction.get("object", "")), str(correction.get("field_name", "")))
+        if not key[0]:
+            continue
+        if correction.get("corrected_value") == "not_the_cause":
+            ruled_out[key] = correction
+        else:
+            corrected[key] = correction
+
+    previous_best = max((c.total for c in candidates), default=0.0)
+    re_ranked: list[Candidate] = []
+    for candidate in candidates:
+        key = (candidate.object, candidate.field)
+        if key in ruled_out:
+            candidate.status = "ruled_out"
+            candidate.ruled_out_reason = (
+                "operator correction: "
+                + str(ruled_out[key].get("reason") or "not the cause")
+            )
+            candidate.note = candidate.ruled_out_reason
+        elif key in corrected:
+            correction = corrected[key]
+            candidate.note = (
+                "operator correction applied: "
+                f"{correction.get('original_value')} → "
+                f"{correction.get('corrected_value')} "
+                f"({correction.get('reason', '')})"
+            )
+            candidate.scores["correction"] = 1.0
+            candidate.total = previous_best + 1.0
+        re_ranked.append(candidate)
+
+    return sorted(
+        re_ranked,
+        key=lambda c: (c.status == "ranked", c.total),
+        reverse=True,
+    )
+
+
+def attribute_advanced(data: dict, corrections: tuple[dict, ...] = ()) -> AdvancedAttribution:
     """Attribute one advanced scenario (I–Q) by mechanism, across
     all four change sources. Never guesses: when no candidate
     reaches the threshold, the platform either names the
-    dependency the evidence points at (L) or declines."""
+    dependency the evidence points at (L) or declines.
+    ``corrections`` are operator corrections (R14) recorded
+    earlier for this scenario — they are applied to the ranking
+    before the threshold is judged."""
     scenario_id = str(data.get("scenario_id", ""))
     classes = classify_errors(data)
     mechanism, _top_class = incident_mechanism(classes)
     _onset_point, onset_time = incident_onset(classes)
     candidates, sources = rank_candidates(data, mechanism, classes, onset_time)
+    correction_applied = bool(corrections)
+    if corrections:
+        candidates = apply_operator_corrections(candidates, list(corrections))
     gaps = metric_gaps(data, mechanism)
     failing_upstream, failing_service = _failing_names(data, classes)
     ranked = [c for c in candidates if c.status == "ranked"]
@@ -1029,6 +1099,7 @@ def attribute_advanced(data: dict) -> AdvancedAttribution:
             exonerations=exonerations,
             metric_gaps=gaps,
             reason=reason,
+            correction_applied=correction_applied,
         )
 
     # No candidate reaches the threshold. Is the cause a saturated
@@ -1059,6 +1130,7 @@ def attribute_advanced(data: dict) -> AdvancedAttribution:
                     f"exonerated — no mesh change touches "
                     f"{failing_upstream} and no UO/UH flag exists"
                 ),
+                correction_applied=correction_applied,
             )
 
     missing = []
@@ -1084,4 +1156,5 @@ def attribute_advanced(data: dict) -> AdvancedAttribution:
             "naming the nearest change"
         ),
         missing=tuple(missing),
+        correction_applied=correction_applied,
     )

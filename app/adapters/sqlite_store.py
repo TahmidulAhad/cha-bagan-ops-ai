@@ -161,6 +161,70 @@ CREATE TABLE IF NOT EXISTS verifications (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- R13–R14 (Phase 6): the platform's own telemetry (its own spans,
+-- metrics, logs and worker heartbeats), the three 14B alert
+-- states, and the operator corrections the ranking reuses.
+-- Own telemetry lives in the same shared store as the incidents,
+-- so it survives restarts and stays readable while the monitored
+-- service is down.
+CREATE TABLE IF NOT EXISTS own_spans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    parent_span_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'stage',
+    status TEXT NOT NULL DEFAULT 'ok',
+    started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    ended_at TEXT NOT NULL DEFAULT (datetime('now')),
+    duration_ms REAL NOT NULL DEFAULT 0,
+    attributes_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS own_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    labels_json TEXT NOT NULL DEFAULT '{}',
+    value REAL NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS own_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    severity TEXT NOT NULL DEFAULT 'INFO',
+    message TEXT NOT NULL DEFAULT '',
+    trace_id TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS own_heartbeats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL DEFAULT 'worker',
+    beat_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'ok',
+    fired_at TEXT,
+    cleared_at TEXT,
+    condition_since TEXT,
+    condition_false_since TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS operator_corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id TEXT NOT NULL,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    field TEXT NOT NULL,
+    object TEXT NOT NULL DEFAULT '',
+    field_name TEXT NOT NULL DEFAULT '',
+    original_value TEXT NOT NULL DEFAULT '',
+    corrected_value TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -389,17 +453,45 @@ class SqliteStore:
         actor: str = "",
         note: str = "",
         data: dict | None = None,
+        timestamp: str | None = None,
     ) -> int:
         """Append one history event. Timestamps are UTC (SQLite
-        datetime('now')); display is +06:00."""
+        datetime('now')); display is +06:00. ``timestamp`` lets a
+        caller record an event at an explicit time (tests and
+        replays) — otherwise the current time is used."""
         with self._conn:
-            cursor = self._conn.execute(
-                """INSERT INTO history
-                   (entity_id, event_type, actor, note, data_json)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (entity_id, event_type, actor, note, json.dumps(data or {})),
-            )
+            if timestamp is None:
+                cursor = self._conn.execute(
+                    """INSERT INTO history
+                       (entity_id, event_type, actor, note, data_json)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (entity_id, event_type, actor, note, json.dumps(data or {})),
+                )
+            else:
+                cursor = self._conn.execute(
+                    """INSERT INTO history
+                       (entity_id, event_type, actor, note, data_json,
+                        timestamp)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        entity_id,
+                        event_type,
+                        actor,
+                        note,
+                        json.dumps(data or {}),
+                        timestamp,
+                    ),
+                )
             return int(cursor.lastrowid)
+
+    def list_recent_history(self, limit: int = 1000) -> list[dict]:
+        """All recent history events, newest last — the alert
+        evaluation scans these for self-heal reverts."""
+        rows = self._conn.execute(
+            "SELECT * FROM history ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [self._history_row(row) for row in reversed(rows)]
 
     def list_history(self, entity_id: str) -> list[dict]:
         """Events for one incident — plus events whose data names a
@@ -673,22 +765,43 @@ class SqliteStore:
     # -- outbox: telemetry that arrived while the Collector was down.
 
     def outbox_enqueue(
-        self, dedupe_key: str, scenario_id: str, kind: str, payload: dict
+        self,
+        dedupe_key: str,
+        scenario_id: str,
+        kind: str,
+        payload: dict,
+        timestamp: str | None = None,
     ) -> bool:
         """Queue one item. Returns False when the key is already
-        queued (a duplicate is dropped, never stored twice)."""
+        queued (a duplicate is dropped, never stored twice).
+        ``timestamp`` records an explicit queue time (tests)."""
         with self._conn:
-            cursor = self._conn.execute(
-                """INSERT OR IGNORE INTO telemetry_outbox
-                   (dedupe_key, scenario_id, kind, payload_json)
-                   VALUES (?, ?, ?, ?)""",
-                (
-                    dedupe_key,
-                    scenario_id,
-                    kind,
-                    json.dumps(payload),
-                ),
-            )
+            if timestamp is None:
+                cursor = self._conn.execute(
+                    """INSERT OR IGNORE INTO telemetry_outbox
+                       (dedupe_key, scenario_id, kind, payload_json)
+                       VALUES (?, ?, ?, ?)""",
+                    (
+                        dedupe_key,
+                        scenario_id,
+                        kind,
+                        json.dumps(payload),
+                    ),
+                )
+            else:
+                cursor = self._conn.execute(
+                    """INSERT OR IGNORE INTO telemetry_outbox
+                       (dedupe_key, scenario_id, kind, payload_json,
+                        queued_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        dedupe_key,
+                        scenario_id,
+                        kind,
+                        json.dumps(payload),
+                        timestamp,
+                    ),
+                )
         return cursor.rowcount == 1
 
     def outbox_list(self) -> list[dict]:
@@ -803,3 +916,324 @@ class SqliteStore:
             (incident_id,),
         ).fetchone()
         return json.loads(row["verification_json"]) if row else None
+
+    # ------------------------------------------------------------------
+    # Own telemetry (R13)
+    # ------------------------------------------------------------------
+
+    def record_own_span(
+        self,
+        trace_id: str,
+        span_id: str,
+        parent_span_id: str,
+        name: str,
+        stage: str,
+        kind: str,
+        status: str,
+        attributes: dict,
+        started_at: str,
+        ended_at: str,
+        duration_ms: float,
+    ) -> dict:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO own_spans
+                   (trace_id, span_id, parent_span_id, name, stage,
+                    kind, status, started_at, ended_at, duration_ms,
+                    attributes_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    name,
+                    stage,
+                    kind,
+                    status,
+                    started_at,
+                    ended_at,
+                    float(duration_ms),
+                    json.dumps(attributes),
+                ),
+            )
+        return {
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "parent_span_id": parent_span_id,
+            "name": name,
+            "stage": stage,
+            "kind": kind,
+            "status": status,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "duration_ms": float(duration_ms),
+            "attributes": dict(attributes),
+        }
+
+    def list_own_spans(
+        self, trace_id: str | None = None, limit: int = 200
+    ) -> list[dict]:
+        if trace_id:
+            rows = self._conn.execute(
+                "SELECT * FROM own_spans WHERE trace_id = ? ORDER BY id LIMIT ?",
+                (trace_id, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM own_spans ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [self._own_span_row(row) for row in rows]
+
+    @staticmethod
+    def _own_span_row(row: sqlite3.Row) -> dict:
+        return {
+            "trace_id": row["trace_id"],
+            "span_id": row["span_id"],
+            "parent_span_id": row["parent_span_id"],
+            "name": row["name"],
+            "stage": row["stage"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "duration_ms": float(row["duration_ms"]),
+            "attributes": json.loads(row["attributes_json"]),
+        }
+
+    def record_own_metric(
+        self, name: str, value: float, labels: dict | None = None
+    ) -> dict:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO own_metrics (name, labels_json, value)
+                   VALUES (?, ?, ?)""",
+                (name, json.dumps(labels or {}), float(value)),
+            )
+        return {
+            "name": name,
+            "labels": dict(labels or {}),
+            "value": float(value),
+        }
+
+    def list_own_metrics(
+        self, name: str | None = None, limit: int = 200
+    ) -> list[dict]:
+        if name:
+            rows = self._conn.execute(
+                "SELECT * FROM own_metrics WHERE name = ? ORDER BY id DESC LIMIT ?",
+                (name, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM own_metrics ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [
+            {
+                "name": row["name"],
+                "labels": json.loads(row["labels_json"]),
+                "value": float(row["value"]),
+                "recorded_at": row["recorded_at"],
+            }
+            for row in rows
+        ]
+
+    def record_own_log(
+        self,
+        severity: str,
+        message: str,
+        trace_id: str = "",
+        attributes: dict | None = None,
+    ) -> dict:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO own_logs
+                   (severity, message, trace_id, attributes_json)
+                   VALUES (?, ?, ?, ?)""",
+                (severity, message, trace_id, json.dumps(attributes or {})),
+            )
+        return {
+            "severity": severity,
+            "message": message,
+            "trace_id": trace_id,
+            "attributes": dict(attributes or {}),
+        }
+
+    def list_own_logs(self, limit: int = 200) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM own_logs ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [
+            {
+                "severity": row["severity"],
+                "message": row["message"],
+                "trace_id": row["trace_id"],
+                "attributes": json.loads(row["attributes_json"]),
+                "recorded_at": row["recorded_at"],
+            }
+            for row in rows
+        ]
+
+    def record_heartbeat(
+        self, source: str = "worker", timestamp: str | None = None
+    ) -> dict:
+        with self._conn:
+            if timestamp is None:
+                self._conn.execute(
+                    "INSERT INTO own_heartbeats (source) VALUES (?)",
+                    (source,),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO own_heartbeats (source, beat_at) "
+                    "VALUES (?, ?)",
+                    (source, timestamp),
+                )
+        return {"source": source, "beat_at": self.last_heartbeat(source)}
+
+    def last_heartbeat(self, source: str = "worker") -> str | None:
+        row = self._conn.execute(
+            """SELECT MAX(beat_at) FROM own_heartbeats WHERE source = ?""",
+            (source,),
+        ).fetchone()
+        return None if row is None or row[0] is None else str(row[0])
+
+    def heartbeat_times(self, source: str = "worker", limit: int = 10000) -> list[str]:
+        """All heartbeat times for a source, oldest first — the
+        own SLO's availability buckets are computed from these."""
+        rows = self._conn.execute(
+            """SELECT beat_at FROM own_heartbeats
+               WHERE source = ?
+               ORDER BY beat_at ASC LIMIT ?""",
+            (source, int(limit)),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Alerts (R13 — the three 14B alerts)
+    # ------------------------------------------------------------------
+
+    def save_alert_state(self, state: dict) -> None:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO alerts
+                   (alert_id, state, fired_at, cleared_at,
+                    condition_since, condition_false_since, detail,
+                    evidence_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(alert_id) DO UPDATE SET
+                       state = excluded.state,
+                       fired_at = excluded.fired_at,
+                       cleared_at = excluded.cleared_at,
+                       condition_since = excluded.condition_since,
+                       condition_false_since = excluded.condition_false_since,
+                       detail = excluded.detail,
+                       evidence_json = excluded.evidence_json,
+                       updated_at = datetime('now')""",
+                (
+                    state["alert_id"],
+                    state["state"],
+                    state.get("fired_at"),
+                    state.get("cleared_at"),
+                    state.get("condition_since"),
+                    state.get("condition_false_since"),
+                    state.get("detail", ""),
+                    json.dumps(state.get("evidence", []) or []),
+                ),
+            )
+
+    def get_alert_state(self, alert_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM alerts WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+        return None if row is None else self._alert_row(row)
+
+    def list_alert_states(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM alerts ORDER BY alert_id"
+        ).fetchall()
+        return [self._alert_row(row) for row in rows]
+
+    @staticmethod
+    def _alert_row(row: sqlite3.Row) -> dict:
+        return {
+            "alert_id": row["alert_id"],
+            "state": row["state"],
+            "fired_at": row["fired_at"],
+            "cleared_at": row["cleared_at"],
+            "condition_since": row["condition_since"],
+            "condition_false_since": row["condition_false_since"],
+            "detail": row["detail"],
+            "evidence": json.loads(row["evidence_json"]),
+            "updated_at": row["updated_at"],
+        }
+
+    # ------------------------------------------------------------------
+    # Operator corrections (R14)
+    # ------------------------------------------------------------------
+
+    def save_correction(self, correction: dict) -> int:
+        with self._conn:
+            cursor = self._conn.execute(
+                """INSERT INTO operator_corrections
+                   (incident_id, scenario_id, field, object, field_name,
+                    original_value, corrected_value, reason, actor)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    correction["incident_id"],
+                    correction.get("scenario_id", ""),
+                    correction["field"],
+                    correction.get("object", ""),
+                    correction.get("field_name", ""),
+                    correction.get("original_value", ""),
+                    correction.get("corrected_value", ""),
+                    correction.get("reason", ""),
+                    correction.get("actor", ""),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def list_corrections(
+        self,
+        scenario_id: str | None = None,
+        incident_id: str | None = None,
+        field: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict]:
+        conditions: list[str] = []
+        params: list[str] = []
+        if scenario_id is not None:
+            conditions.append("scenario_id = ?")
+            params.append(scenario_id)
+        if incident_id is not None:
+            conditions.append("incident_id = ?")
+            params.append(incident_id)
+        if field is not None:
+            conditions.append("field = ?")
+            params.append(field)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM operator_corrections {where} "
+            f"ORDER BY id ASC LIMIT ?",
+            (*params, int(limit)),
+        ).fetchall()
+        return [self._correction_row(row) for row in rows]
+
+    @staticmethod
+    def _correction_row(row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "incident_id": row["incident_id"],
+            "scenario_id": row["scenario_id"],
+            "field": row["field"],
+            "object": row["object"],
+            "field_name": row["field_name"],
+            "original_value": row["original_value"],
+            "corrected_value": row["corrected_value"],
+            "reason": row["reason"],
+            "actor": row["actor"],
+            "created_at": row["created_at"],
+        }
