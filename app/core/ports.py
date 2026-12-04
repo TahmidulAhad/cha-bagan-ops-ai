@@ -106,3 +106,89 @@ class IncidentStore(Protocol):
 
     def increment_replay(self, incident_id: str, idempotency_key: str) -> None:
         ...
+
+
+class TelemetryStore(Protocol):
+    """One backend per signal (R7): the trace, log and metrics
+    backends the Collector feeds, plus the outbox that holds
+    telemetry while the Collector is down."""
+
+    def store_spans(self, scenario_id: str, spans: list[dict]) -> int:
+        ...
+
+    def get_spans(self, scenario_id: str) -> list[dict]:
+        ...
+
+    def store_logs(self, scenario_id: str, logs: list[dict]) -> int:
+        ...
+
+    def get_logs(self, scenario_id: str) -> list[dict]:
+        ...
+
+    def store_counters(self, scenario_id: str, counters: list[dict]) -> int:
+        ...
+
+    def get_counters(self, scenario_id: str) -> list[dict]:
+        ...
+
+    def telemetry_counts(self, scenario_id: str) -> dict:
+        ...
+
+    def outbox_enqueue(
+        self, dedupe_key: str, scenario_id: str, kind: str, payload: dict
+    ) -> bool:
+        ...
+
+    def outbox_list(self) -> list[dict]:
+        ...
+
+    def outbox_drain(self) -> list[dict]:
+        ...
+
+    def set_telemetry_state(self, key: str, value: str) -> None:
+        ...
+
+    def get_telemetry_state(self, key: str) -> str | None:
+        ...
+
+
+class Collector(Protocol):
+    """The OpenTelemetry Collector pipeline (R7). The core never
+    sees whether the pipeline is real or a stand-in; the adapter
+    reports its mode honestly through health()."""
+
+    def health(self) -> dict:
+        ...
+
+    def is_degraded(self) -> tuple[bool, str]:
+        ...
+
+    def ingest(self, data: dict, split: bool = False) -> dict:
+        ...
+
+    def simulate_outage(self, seconds: int) -> dict:
+        ...
+
+    def recover(self) -> dict:
+        ...
+
+
+class MetricsQuery(Protocol):
+    """Query the metrics backend (R9, PromQL-shaped)."""
+
+    def query_metrics(self, query: str, scenario_id: str) -> dict:
+        ...
+
+
+class LogQuery(Protocol):
+    """Query the log backend (R9, LogQL-shaped)."""
+
+    def query_logs(self, query: str, scenario_id: str) -> dict:
+        ...
+
+
+class TraceQuery(Protocol):
+    """Query the trace backend (R9, TraceQL-shaped)."""
+
+    def query_traces(self, query: str, scenario_id: str) -> dict:
+        ...

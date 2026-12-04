@@ -1,9 +1,9 @@
 # CHA-BAGAN OPS AI — agentic incident commander for Kolapata Pay
 
-**Phase 3 done: Judgement 3 (R4+R5+R6)** — recovery ladder + safety
-gate, idempotent execution + audit trail, lifecycle + closure.
+**Phase 4 done: Part II first chunk (R7+R8+R9)** — OTel Collector
+(stand-in, see ADR-004), 72h SLO evaluation, evidence correlation.
 Part I (Sections 1–16 + Appendices A–D) is complete: R1–R6,
-scenarios A–H. Next: Part II (R7–R17).
+scenarios A–H. Next: R10–R12.
 
 Team Tectonic · AI Builders Hackathon final, MU CSE Fest 2026, Sylhet.
 24-hour build; local execution. The problem statement is
@@ -58,6 +58,14 @@ Or: `./run.sh` (creates the venv and installs deps on first run).
 | `PATCH /incidents/{id}` | change severity with a reason, or move back to review |
 | `POST /incidents/{id}/plans` | create a new ladder plan (re-plan after a failed verification; tried actions are never re-proposed) |
 | `POST /incidents/{id}/approvals` | approve / reject / escalate a plan or a single action (alias: `/approve`) |
+| `GET /telemetry/status` | R7: Collector mode (stand-in/real), pipeline stages, degraded flag, outbox depth, stored counts |
+| `GET /advanced-scenarios` | the 9 advanced scenarios (I–Q) + load state |
+| `POST /telemetry/ingest` | R7: run a scenario's telemetry through the Collector pipeline into the store (idempotent) |
+| `POST /telemetry/collector/outage` | R7: simulate a Collector outage for N seconds — platform goes DEGRADED, queues to the outbox |
+| `POST /telemetry/collector/recover` | R7: drain the outbox once (no double count) and clear the degraded flag |
+| `GET /slo72?scenario=I` | R8: 72h SLI, all 4 burn tiers + worst long-window burn, no-data alerts, counter resets, latency SLI (p99), per-merchant SLI, queueing-before-first-503 |
+| `GET /evidence?scenario=I&query=...` | R9: PromQL/LogQL/TraceQL query + joined evidence + named gaps |
+| `GET /evidence/bundle?scenario=I` | R9: the three default queries + joins + calibrated insufficient-evidence assessment |
 | `POST /incidents/{id}/actions` | execute an approved action; idempotent on replay (alias: `/execute`) |
 | `POST /incidents/{id}/verification` | record a verified recovery, or return the incident to planning |
 | `POST /incidents/{id}/closure` | close with recovery + budget consumed; refuses without a verification |
@@ -191,13 +199,50 @@ seed: replace the contents of `fixtures/` (keep `index.json` +
 format), delete `data/cha-bagan.db`, restart. No code change — the
 loader validates the columns and fails loudly on a malformed file.
 
+## Phase 4 — Part II first chunk (R7+R8+R9)
+
+- **R7 Collect** (`app/adapters/otel_collector.py`): the pipeline
+  parses the real `config/otel-collector.yaml` (verbatim copy of the
+  organiser's file) and runs the stages in order — memory_limiter
+  (512 MiB), resource, transform (normalises the mixed
+  `http.status_code` / `http.response.status_code` names), tail
+  sampling (error traces always kept, rest by deterministic
+  `hash(trace_id) % 100 < 10`), batch — into one SQLite backend per
+  signal. **Docker is not available in this VM, so the Collector is
+  a local stand-in, honestly labelled as one** (see
+  `docs/ADR-004-collector-stand-in.md`); `mode: real` in
+  `config.yaml` POSTs OTLP/HTTP to a real Collector when one is up.
+  Outage → DEGRADED label + outbox queue; recover drains once.
+- **R8 Observe** (`app/core/slo72.py`): 72h of 1-minute counters.
+  All 4 tiers at window end + worst long-window burn (Tier 4's 3d
+  window is the whole 72h). Counter resets are baselines, never
+  burns. A scrape gap is a NO-DATA alert, never a silent zero.
+  Latency SLI (p99 vs 1000 ms) alongside the error SLI. Per-merchant
+  SLI: M-1007 is 100% failing in the last 2h inside a healthy
+  aggregate. Queueing: the first-503 onset is the first UO error,
+  not the first stray 500.
+- **R9 Correlate** (`app/core/evidence.py`): PromQL (`increase` /
+  `rate` / `resets`, `sum by`), LogQL (`{labels} |= / != / |~`),
+  TraceQL (`{status=error}`, `{resource.service.name="…"}`, span
+  attributes, `{duration > 1s}`). Joins by trace_id, x-request-id,
+  exemplars; a failed join is a named EVIDENCE GAP (the advanced
+  fixtures carry no exemplars and no x-request-id — the platform
+  says so instead of inventing links). Scenario P is calibrated
+  INSUFFICIENT EVIDENCE: no traces, no logs, scrape gap
+  3920–3921, history rewritten (sha/author "unknown").
+
+Verified live: `scripts/verify_acceptance_part2.py` checks the
+platform against `pset_final/tests/acceptance/cases-part2.json` —
+**18/18 pass** (I, J, N, P covered by R7–R9; K, L, M, O, Q need
+R10+; R needs R15/R16).
+
 ## Tests
 
 ```bash
 .venv/bin/pytest -v
 ```
 
-100 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
+140 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
 config-driven recomputation, idempotent reload, drop-in loader, API,
 attribution per scenario (A–H + three decline cases), blast radius +
 severity (incl. B-not-SEV-1, E-pod-named-SEV-2, D amplification 2.78x /
@@ -206,8 +251,14 @@ scenario (F propose-only, G refuse+escalate, H escalate-only, B/D
 auto, A/E/C held), idempotent execution + replay + the three
 distinguishable 409s, lifecycle transitions + closure rules, the
 full HTTP chain (A approve → execute → replay → verify → close →
-RESOLVED; G/H no-loop; B/D auto to VERIFYING), and the core-import
-architecture test.
+RESOLVED; G/H no-loop; B/D auto to VERIFYING), the core-import
+architecture test, **plus 40 Phase 4 tests: 72h SLO (all 4 tiers,
+reset-no-burn, gap→no-data, M-1007 100% inside healthy aggregate,
+latency SLI, queueing), evidence queries/joins/gaps (PromQL/LogQL/
+TraceQL, broken joins reported, P calibrated insufficient),
+Collector (stand-in stages, outage→degraded + recovery without
+double count, real-mode unreachable reported honestly), and the
+Phase 4 API chain.**
 
 ## Config
 
@@ -218,11 +269,21 @@ and tier decisions recompute from the same stored data.
 
 ## What is NOT here yet (next steps)
 
-- **Part II (R7–R17):** OTel Collector, 72h evaluator, Git Saga, agent
-  loop R15/R16, two instances + load balancer.
+- **Part II continued (R10–R17):** attribute across the 4 change
+  sources + rank candidates (R10), remediate through Git as a Saga
+  (R11), verify cause-removed vs symptom-resolved with a hold
+  period (R12), platform self-telemetry + dead-man's switch (R13),
+  calibration + post-incident review (R14), bounded agent loop +
+  guardrails as code (R15/R16), two API instances + load balancer
+  (R17).
 
 ## Honest limitations
 
+- **The Collector is a stand-in** (see ADR-004): no Docker in this
+  VM, so the real otel-collector-contrib binary does not run here.
+  The pipeline shape, config, and stage order are the real ones;
+  on a machine with Docker, set `telemetry.collector.mode: real`
+  and run the organiser's stack.
 - Fixtures are the **official organizer files, corrected reading**
   (`fixtures/corrected/` from github.com/LotifurShabbir/pset_final,
   seed 20261203). The base (uncorrected) reading differs in B (0.7% vs

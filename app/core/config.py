@@ -129,6 +129,35 @@ class RemediationConfig:
 
 
 @dataclass(frozen=True)
+class TelemetryConfig:
+    """R7 Collect: how telemetry reaches the platform.
+
+    mode "real" talks OTLP/HTTP to a running Collector (the docker
+    stack in pset_final/stack/); mode "stand-in" runs the same
+    pipeline stages in-process because this VM has no docker.
+    The mode is always reported honestly by GET /telemetry/status —
+    a stand-in is never presented as a real Collector.
+    """
+
+    mode: str = "stand-in"  # stand-in | real
+    config_file: str = "config/otel-collector.yaml"
+    otlp_http_endpoint: str = "http://localhost:4318"
+    memory_limit_mib: int = 512
+    tail_sample_rest_pct: int = 10
+
+
+@dataclass(frozen=True)
+class Slo72Config:
+    """R8 Observe: 72-hour SLO evaluation knobs (Section 18)."""
+
+    latency_threshold_ms: int = 1000  # p99 above this = latency SLI fires
+    latency_objective: float = 0.999  # share of requests within threshold
+    budgeting_method: str = "occurrences"  # occurrences | timeslices
+    low_traffic_min_requests: int = 100  # below this in a window: guard, no page
+    merchant_recent_window_minutes: int = 120  # per-merchant "recent" window
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     slo: SloConfig
     exclusions: ExclusionConfig = field(default_factory=ExclusionConfig)
@@ -139,3 +168,5 @@ class PlatformConfig:
     remediation: RemediationConfig = field(default_factory=RemediationConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     timezone: TimezoneConfig = field(default_factory=TimezoneConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    slo72: Slo72Config = field(default_factory=Slo72Config)

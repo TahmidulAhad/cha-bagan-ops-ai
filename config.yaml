@@ -142,3 +142,26 @@ timezone:
   store: UTC
   display: "+06:00"
 
+telemetry:
+  # R7 Collect. mode "stand-in" runs the Collector pipeline stages
+  # in-process (this VM has no docker, so the real Collector from
+  # pset_final/stack cannot run here). mode "real" talks OTLP/HTTP
+  # to a running Collector. GET /telemetry/status always reports the
+  # mode honestly — a stand-in is never presented as a real Collector.
+  # The pipeline definition itself is config/otel-collector.yaml,
+  # copied verbatim from the official repo (pset_final/stack/).
+  collector:
+    mode: "stand-in"
+    config_file: "config/otel-collector.yaml"
+    otlp_http_endpoint: "http://localhost:4318"
+    memory_limit_mib: 512
+    tail_sample_rest_pct: 10
+
+slo72:
+  # R8 Observe: 72-hour SLO evaluation over 1-minute counters.
+  latency_threshold_ms: 1000   # p99 above this = the latency SLI fires
+  latency_objective: 0.999     # share of requests within the threshold
+  budgeting_method: "occurrences"  # occurrences | timeslices
+  low_traffic_min_requests: 100    # below this in a window: guard, no page
+  merchant_recent_window_minutes: 120  # per-merchant "recent" window
+

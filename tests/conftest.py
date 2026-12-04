@@ -34,6 +34,13 @@ def fixtures(project_root):
     return FixtureLoader(project_root / "fixtures")
 
 
+@pytest.fixture(scope="session")
+def advanced(project_root):
+    from app.adapters import AdvancedFixtureLoader
+
+    return AdvancedFixtureLoader(project_root / "fixtures" / "advanced")
+
+
 @pytest.fixture()
 def store(tmp_path):
     db = SqliteStore(tmp_path / "test.db")

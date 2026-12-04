@@ -17,7 +17,9 @@ from ..core.config import (
     RemediationConfig,
     SafetyConfig,
     SelfHealController,
+    Slo72Config,
     SloConfig,
+    TelemetryConfig,
     Tier,
     TimezoneConfig,
 )
@@ -129,6 +131,41 @@ def load_config(path: str | Path) -> PlatformConfig:
         store=str(tz_raw.get("store", "UTC")),
         display=str(tz_raw.get("display", "+06:00")),
     )
+
+    tel_raw = raw.get("telemetry", {}).get("collector", {})
+    telemetry = TelemetryConfig(
+        mode=str(tel_raw.get("mode", "stand-in")),
+        config_file=str(tel_raw.get("config_file", "config/otel-collector.yaml")),
+        otlp_http_endpoint=str(
+            tel_raw.get("otlp_http_endpoint", "http://localhost:4318")
+        ),
+        memory_limit_mib=int(tel_raw.get("memory_limit_mib", 512)),
+        tail_sample_rest_pct=int(tel_raw.get("tail_sample_rest_pct", 10)),
+    )
+    if telemetry.mode not in ("stand-in", "real"):
+        raise ConfigError(
+            f"config.yaml: telemetry.collector.mode must be "
+            f"'stand-in' or 'real', got {telemetry.mode!r}"
+        )
+
+    slo72_raw = raw.get("slo72", {})
+    slo72 = Slo72Config(
+        latency_threshold_ms=int(slo72_raw.get("latency_threshold_ms", 1000)),
+        latency_objective=float(slo72_raw.get("latency_objective", 0.999)),
+        budgeting_method=str(slo72_raw.get("budgeting_method", "occurrences")),
+        low_traffic_min_requests=int(
+            slo72_raw.get("low_traffic_min_requests", 100)
+        ),
+        merchant_recent_window_minutes=int(
+            slo72_raw.get("merchant_recent_window_minutes", 120)
+        ),
+    )
+    if slo72.budgeting_method not in ("occurrences", "timeslices"):
+        raise ConfigError(
+            "config.yaml: slo72.budgeting_method must be 'occurrences' "
+            f"or 'timeslices', got {slo72.budgeting_method!r}"
+        )
+
     return PlatformConfig(
         slo=slo,
         exclusions=exclusions,
@@ -139,4 +176,6 @@ def load_config(path: str | Path) -> PlatformConfig:
         remediation=remediation,
         safety=safety,
         timezone=timezone,
+        telemetry=telemetry,
+        slo72=slo72,
     )

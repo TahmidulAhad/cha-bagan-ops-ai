@@ -155,6 +155,51 @@
     </table>
     <p class="note" id="assumptionNote"></p>
   </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h2>Part II — Collect · Observe · Correlate (R7–R9)</h2>
+    <div class="sub">Advanced scenarios I–Q: 72 hours of 1-minute counters, OTLP traces and logs, change events from four sources. Telemetry flows through the Collector pipeline into one backend per signal.</div>
+    <p>
+      <span class="sub">Collector: </span><span id="collStatus"><span class="badge nopage">—</span></span>
+      <span class="sub" id="collMode">—</span>
+      <button onclick="ingestAdvanced()" style="background:var(--blue);color:#0f172a;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:700;">Ingest via Collector</button>
+      <button onclick="outageAdvanced()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Simulate outage (90s)</button>
+      <button onclick="recoverAdvanced()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Recover</button>
+    </p>
+    <div class="sub" id="collBackends">—</div>
+    <div class="scen" id="advScenarios" style="margin-top:10px;"></div>
+    <h2 style="margin-top:16px;">72-hour SLO (R8)</h2>
+    <div class="big" id="slo72Overall">—</div>
+    <div class="sub" id="slo72Sub">—</div>
+    <div id="slo72Decision" style="margin:8px 0;"></div>
+    <table>
+      <thead><tr><th>Tier</th><th>Windows</th><th>Long burn</th><th>Short burn</th><th>Threshold</th><th>Max long burn</th><th>Fires</th></tr></thead>
+      <tbody id="slo72TierBody"></tbody>
+    </table>
+    <p class="note" id="slo72Alerts"></p>
+    <h2 style="margin-top:16px;">Latency SLI (R8) — p99 per route</h2>
+    <table>
+      <thead><tr><th>Route</th><th>p99 (72h)</th><th>Within threshold (72h)</th><th>p99 (last 60m)</th><th>Within threshold (last 60m)</th><th>Fires</th></tr></thead>
+      <tbody id="latencyBody"></tbody>
+    </table>
+    <h2 style="margin-top:16px;">Per-merchant SLI (R8)</h2>
+    <table>
+      <thead><tr><th>Merchant</th><th>Error rate (72h)</th><th>Error rate (recent)</th><th>Hidden in aggregate</th></tr></thead>
+      <tbody id="merchantBody"></tbody>
+    </table>
+    <p class="note" id="merchantNote"></p>
+    <h2 style="margin-top:16px;">Evidence by query (R9)</h2>
+    <div class="sub">Default query set: UO increase (PromQL) · overflow logs (LogQL) · error traces (TraceQL). Joins by trace_id / x-request-id / exemplars; a failed join is a named gap, never a silent drop.</div>
+    <table>
+      <thead><tr><th>Query</th><th>Kind</th><th>Result</th></tr></thead>
+      <tbody id="evQueryBody"></tbody>
+    </table>
+    <table style="margin-top:10px;">
+      <thead><tr><th>Join</th><th>Status</th><th>Joined</th><th>Gaps</th></tr></thead>
+      <tbody id="evJoinBody"></tbody>
+    </table>
+    <p class="note" id="evAssessment"></p>
+  </div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -328,6 +373,93 @@ async function closeIncident() {
 
 document.getElementById("runChainBtn").onclick = () => loadIncident(true);
 loadScenarios().then(render);
+
+// ------------------------------------------- Part II (R7–R9)
+let currentAdv = "I";
+
+async function loadAdvScenarios() {
+  const r = await fetch("/advanced-scenarios");
+  const data = await r.json();
+  const box = $("advScenarios");
+  box.innerHTML = "";
+  data.scenarios.forEach(s => {
+    const b = document.createElement("button");
+    b.textContent = s.id + " — " + s.title + (s.ingested ? " ✓" : "");
+    if (s.id === currentAdv) b.classList.add("active");
+    b.onclick = () => { currentAdv = s.id; document.querySelectorAll("#advScenarios button").forEach(x => x.classList.remove("active")); b.classList.add("active"); renderAdvanced(); };
+    box.appendChild(b);
+  });
+}
+
+async function renderAdvanced() {
+  try {
+    const [status, slo, bundle] = await Promise.all([
+      fetch("/telemetry/status").then(r => r.json()),
+      fetch("/slo72?scenario=" + currentAdv).then(r => { if (!r.ok) throw new Error("slo72 " + r.status); return r.json(); }),
+      fetch("/evidence/bundle?scenario=" + currentAdv).then(r => { if (!r.ok) throw new Error("evidence " + r.status); return r.json(); }),
+    ]);
+    $("collStatus").innerHTML = '<span class="badge ' + (status.degraded ? "page" : "nopage") + '">' + (status.degraded ? "DEGRADED" : "HEALTHY") + "</span>";
+    $("collMode").textContent = "mode " + status.mode + " · " + status.note;
+    $("collBackends").textContent = "Backends — traces: " + status.backends.traces.rows + " spans · logs: " + status.backends.logs.rows + " records · metrics: " + status.backends.metrics.points + " points · outbox: " + status.outbox_depth + " queued." + (status.degraded ? " " + status.degraded_reason : "");
+    $("slo72Overall").textContent = "SLI " + pct(slo.overall.sli, 2) + " · error rate " + pct(slo.overall.error_rate, 3);
+    $("slo72Sub").textContent = slo.overall.total_errors.toLocaleString() + " errors / " + slo.overall.total_requests.toLocaleString() + " requests over " + slo.points + " minutes (" + slo.window.start + " → " + slo.window.end + "). Budget (" + slo.budgeting.deciding_method + "): " + slo.budgeting.occurrences.consumed_failures.toLocaleString() + " / " + slo.budgeting.occurrences.allowed_failures.toLocaleString() + " allowed failures consumed.";
+    const d = slo.page_decision;
+    $("slo72Decision").innerHTML = '<span class="badge ' + (d.decision === "PAGE" ? "page" : "nopage") + '">' + d.decision + "</span> <span class='sub'>" + d.reason + "</span>";
+    $("slo72TierBody").innerHTML = slo.tiers.map(t =>
+      "<tr><td>" + t.name + "</td><td>" + t.long_window + " + " + t.short_window + "</td>" +
+      "<td class='num'>" + burn(t.long_burn) + "</td><td class='num'>" + burn(t.short_burn) + "</td>" +
+      "<td class='num'>" + t.threshold.toFixed(1) + "×</td><td class='num'>" + burn(t.max_long_burn) + "</td>" +
+      "<td><span class='badge " + (t.fires ? "fire" : "nofire") + "'>" + (t.fires ? "FIRES" : "no") + "</span></td></tr>" +
+      "<tr><td colspan='7' class='note'>" + t.reason + " Coverage: long " + (t.coverage_long_pct === null ? "—" : t.coverage_long_pct + "%") + ", short " + (t.coverage_short_pct === null ? "—" : t.coverage_short_pct + "%") + ".</td></tr>"
+    ).join("");
+    const alerts = (slo.no_data_alerts || []).map(a => "NO-DATA " + a.start_time + " → " + a.end_time + " (" + a.minutes + " min, " + a.series_with_gap + " series)").join(" · ");
+    const resets = (slo.counter_resets || []).map(r => "reset on " + r.series + " at point " + r.point + " (" + r.before + " → " + r.after + ")").join(" · ");
+    $("slo72Alerts").textContent = (alerts ? "No-data alerts: " + alerts + ". " : "No scrape gaps. ") + (resets ? "Counter resets: " + resets + "." : "No counter resets.");
+    $("latencyBody").innerHTML = slo.latency.map(l =>
+      "<tr><td>" + l.route + "</td><td>" + (l.full_72h.p99_ms === null ? "—" : l.full_72h.p99_ms === Infinity ? ">1000" : l.full_72h.p99_ms + "ms") + "</td>" +
+      "<td>" + pct(l.full_72h.within_threshold_share, 2) + "</td>" +
+      "<td>" + (l.last_60m.p99_ms === null ? (l.last_60m.p99_exceeds_threshold ? ">1000ms" : "—") : l.last_60m.p99_ms + "ms") + "</td>" +
+      "<td>" + pct(l.last_60m.within_threshold_share, 2) + "</td>" +
+      "<td><span class='badge " + (l.fires ? "fire" : "nofire") + "'>" + (l.fires ? "FIRES" : "no") + "</span></td></tr>" +
+      "<tr><td colspan='6' class='note'>" + l.reason + "</td></tr>"
+    ).join("") || "<tr><td colspan='6'>No latency buckets.</td></tr>";
+    $("merchantBody").innerHTML = slo.merchants.map(m =>
+      "<tr><td>" + m.merchant + "</td><td>" + pct(m.full_72h.error_rate, 2) + " (" + m.full_72h.errors + " / " + m.full_72h.total + ")</td>" +
+      "<td>" + pct(m.recent.error_rate, 2) + " (" + m.recent.errors + " / " + m.recent.total + ", last " + m.recent_window_minutes + "m)</td>" +
+      "<td>" + (m.hidden_in_aggregate ? "YES — failing while the aggregate is healthy" : "no") + "</td></tr>"
+    ).join("") || "<tr><td colspan='4'>No merchants.</td></tr>";
+    $("merchantNote").textContent = slo.aggregate_merchant_note;
+    $("evQueryBody").innerHTML = (bundle.queries || []).map(q =>
+      "<tr><td>" + q.query + "</td><td>" + q.kind + "</td><td>" +
+      (q.kind === "promql" ? String(q.value) + (q.note ? " · " + q.note : "") :
+       q.matched_count !== undefined ? q.matched_count + " matched" : "—") + "</td></tr>"
+    ).join("");
+    $("evJoinBody").innerHTML = (bundle.joins || []).map(j =>
+      "<tr><td>" + j.join_type + "</td><td><span class='badge " + (j.status === "joined" ? "nopage" : "fire") + "'>" + j.status + "</span></td>" +
+      "<td>" + j.joined_count + "</td><td>" + (j.gaps || []).map(g => g.kind + ": " + g.missing).join(" · ") + "</td></tr>"
+    ).join("");
+    $("evAssessment").textContent = bundle.assessment + (bundle.orphan_client_spans && bundle.orphan_client_spans.length ? " Orphan CLIENT spans kept as evidence: " + bundle.orphan_client_spans.length + "." : "");
+  } catch (e) {
+    $("err").textContent = "Part II: " + e.message;
+  }
+}
+
+async function ingestAdvanced() {
+  await fetch("/telemetry/ingest", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: currentAdv }) });
+  await renderAdvanced();
+}
+
+async function outageAdvanced() {
+  await fetch("/telemetry/collector/outage", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seconds: 90 }) });
+  await renderAdvanced();
+}
+
+async function recoverAdvanced() {
+  await fetch("/telemetry/collector/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+  await renderAdvanced();
+}
+
+loadAdvScenarios().then(renderAdvanced);
 </script>
 </body>
 </html>

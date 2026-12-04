@@ -1,4 +1,4 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 3: Judgement 3 / R4+R5+R6).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 4: Part II / R7+R8+R9).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
 calls the pure core for SLI, burn-rate, attribution, blast radius,
@@ -68,7 +68,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..adapters import FixtureError, FixtureLoader, SqliteStore, load_config
+from ..adapters import (
+    AdvancedFixtureLoader,
+    CollectorPipeline,
+    FixtureError,
+    FixtureLoader,
+    SqliteStore,
+    load_config,
+)
 from ..core import (
     RemediationAction,
     assess_blast,
@@ -76,7 +83,18 @@ from ..core import (
     build_plan,
     burn as burn_core,
 )
+from ..core import (
+    CounterSeries,
+    evaluate_72h,
+    evidence_bundle,
+    find_orphan_client_spans,
+    join_by_exemplar,
+    join_by_request_id,
+    join_by_trace_id,
+    run_query,
+)
 from ..core import compute_sli
+from ..core.evidence import QueryError
 from ..core.execute import (
     STATUS_EXECUTED,
     STATUS_REPLAYED,
@@ -116,7 +134,7 @@ from ..core.remediate import (
     post_attempt_indicator,
 )
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 ACTOR_AUTO = "auto-agent"
 APPROVER_ROLE = "on-call (sre-demo)"
 
@@ -140,9 +158,66 @@ def create_app(
     config = load_config(config_path)
     fixtures = FixtureLoader(fixtures_dir)
     store = SqliteStore(db_path)
+    project_root = Path(config_path).resolve().parent
+    advanced = AdvancedFixtureLoader(Path(fixtures_dir) / "advanced")
+    collector = CollectorPipeline(
+        config.telemetry, store, project_root=project_root
+    )
 
     app = FastAPI(title="CHA-BAGAN OPS AI", version=VERSION)
     _services_cache: dict = {}
+
+    # ------------------------------------------- Part II (R7–R9) helpers
+
+    def _advanced_data(scenario_id: str) -> dict:
+        """One advanced fixture (I–Q), or 404."""
+        try:
+            return advanced.load_advanced(scenario_id)
+        except FixtureError as exc:
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
+
+    def _ensure_telemetry(scenario_id: str) -> dict:
+        """Ingest an advanced scenario through the Collector
+        pipeline (idempotent: re-ingest replaces the same points,
+        never duplicates them) and return the backend counts.
+        While the Collector is degraded and the scenario is not
+        yet stored, the request is refused (503) — the telemetry
+        is queued in the outbox and becomes available after
+        recovery. A scenario that IS stored keeps serving in
+        degraded mode."""
+        data = _advanced_data(scenario_id)
+        if not store.telemetry_counts(scenario_id)["telemetry_counters"]:
+            result = collector.ingest(data)
+            if result.get("status") == "queued":
+                raise _err(
+                    503,
+                    "COLLECTOR_DEGRADED",
+                    f"telemetry for scenario {scenario_id} is queued "
+                    "in the outbox while the Collector is degraded; "
+                    "it becomes available after recovery",
+                    "The platform keeps serving stored data in "
+                    "degraded mode — this scenario simply has none "
+                    "stored yet.",
+                )
+        return store.telemetry_counts(scenario_id)
+
+    def _stored_telemetry(scenario_id: str) -> dict:
+        """The advanced scenario as the backends hold it — the
+        evaluation and the evidence queries read the backends,
+        never the raw fixture file."""
+        _ensure_telemetry(scenario_id)
+        fixture = _advanced_data(scenario_id)
+        return {
+            "scenario_id": scenario_id,
+            "title": fixture["title"],
+            "window": fixture["window"],
+            "context": fixture["context"],
+            "notes": fixture["notes"],
+            "counters": store.get_counters(scenario_id),
+            "spans": store.get_spans(scenario_id),
+            "logs": store.get_logs(scenario_id),
+            "change_events": fixture["change_events"],
+        }
 
     # ------------------------------------------------------- helpers
 
@@ -689,7 +764,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 3 — Judgement 3 (R4+R5+R6)",
+            "phase": "Phase 4 — Part II (R7+R8+R9)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -715,7 +790,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 3 — Judgement 3 (R4+R5+R6)",
+            "phase": "Phase 4 — Part II (R7+R8+R9)",
             "db": "ok",
             "timezone": {
                 "store": config.timezone.store,
@@ -854,6 +929,156 @@ def create_app(
                 continue
             found.append(revision)
         return {"scenario_id": scenario, "revisions": found}
+
+    # ------------------------------------------- Part II (R7–R9)
+
+    @app.get("/telemetry/status")
+    def telemetry_status() -> dict:
+        """Collector health + degraded flag + per-signal backend
+        counts (R7). The mode is reported honestly: 'stand-in'
+        here, 'real' when the docker stack is up."""
+        health = collector.health()
+        totals = {"telemetry_spans": 0, "telemetry_logs": 0, "telemetry_counters": 0}
+        for scenario_id in store.list_telemetry_scenarios():
+            counts = store.telemetry_counts(scenario_id)
+            for key in totals:
+                totals[key] += counts.get(key, 0)
+        health["backends"] = {
+            "traces": {"store": "telemetry_spans", "rows": totals["telemetry_spans"]},
+            "logs": {"store": "telemetry_logs", "rows": totals["telemetry_logs"]},
+            "metrics": {
+                "store": "telemetry_counters",
+                "points": totals["telemetry_counters"],
+            },
+        }
+        health["scenarios_ingested"] = store.list_telemetry_scenarios()
+        return health
+
+    @app.get("/advanced-scenarios")
+    def advanced_scenarios() -> dict:
+        try:
+            items = advanced.list_scenarios()
+        except FixtureError as exc:
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
+        return {
+            "scenarios": [
+                {
+                    **meta,
+                    "ingested": bool(
+                        store.telemetry_counts(meta["id"])[
+                            "telemetry_counters"
+                        ]
+                    ),
+                }
+                for meta in items
+            ],
+            "variants": advanced.list_variants(),
+        }
+
+    @app.post("/telemetry/ingest")
+    def telemetry_ingest(body: dict) -> dict:
+        """Run one advanced scenario through the Collector
+        pipeline (R7). Idempotent: re-ingest replaces the same
+        points, never duplicates them."""
+        scenario = str(body.get("scenario", "") or "")
+        if not scenario:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'scenario' is required",
+                "Send {'scenario': 'I'} — one of I–Q.",
+            )
+        data = _advanced_data(scenario)
+        split = bool(body.get("split", False))
+        return collector.ingest(data, split=split)
+
+    @app.post("/telemetry/collector/outage")
+    def telemetry_outage(body: dict) -> dict:
+        """Simulate a Collector outage (the stack/faults/
+        collector_outage.sh fault, R7). The platform keeps
+        serving stored data in labelled degraded mode."""
+        seconds = body.get("seconds", 90)
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'seconds' must be an integer",
+            ) from None
+        return collector.simulate_outage(seconds)
+
+    @app.post("/telemetry/collector/recover")
+    def telemetry_recover() -> dict:
+        """The Collector is back: clear degraded mode and drain
+        the outbox through the pipeline (no double-counting)."""
+        return collector.recover()
+
+    @app.get("/slo72")
+    def slo72_endpoint(scenario: str = "I") -> dict:
+        """72-hour SLO evaluation over 1-minute counters (R8):
+        all four tiers, counter resets, no-data alerts, latency
+        SLI, per-merchant SLI, both budgeting methods, the
+        low-traffic guard. Reads the metrics backend, never the
+        raw fixture file."""
+        data = _stored_telemetry(scenario)
+        return evaluate_72h(data, config).to_dict()
+
+    @app.get("/evidence")
+    def evidence_endpoint(scenario: str = "I", query: str = "") -> dict:
+        """Evidence by query (R9): one PromQL / LogQL / TraceQL
+        query, plus the three joins and the named gaps. The query
+        runs against the backends the Collector filled."""
+        if not query:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'query' is required",
+                "Examples: sum(increase(istio_requests_total"
+                "{response_flags=\"UO\"}[30m])), "
+                "{service=\"payments-api\"} |= \"overflow\", "
+                "{status=error}.",
+            )
+        data = _stored_telemetry(scenario)
+        counters = [
+            CounterSeries(
+                name=str(c.get("name", "")),
+                labels=dict(c.get("labels", {}) or {}),
+                type=str(c.get("type", "counter")),
+                values=list(c.get("values", [])),
+            )
+            for c in data["counters"]
+        ]
+        try:
+            result = run_query(
+                query, counters, data["spans"], data["logs"]
+            ).to_dict()
+        except QueryError as exc:
+            raise _err(422, "INVALID_INPUT", str(exc)) from exc
+        trace_join = join_by_trace_id(data["spans"], data["logs"])
+        request_join = join_by_request_id(data["spans"], data["logs"])
+        exemplar_join = join_by_exemplar(counters)
+        return {
+            "scenario_id": scenario,
+            "query": result,
+            "joins": [
+                trace_join.to_dict(),
+                request_join.to_dict(),
+                exemplar_join.to_dict(),
+            ],
+            "orphan_client_spans": find_orphan_client_spans(data["spans"]),
+            "gaps": (
+                trace_join.gaps + request_join.gaps + exemplar_join.gaps
+            ),
+        }
+
+    @app.get("/evidence/bundle")
+    def evidence_bundle_endpoint(scenario: str = "I") -> dict:
+        """The default evidence set for one scenario (R9): the
+        three query shapes, the three joins, orphan spans, and
+        the calibrated insufficient-evidence assessment."""
+        data = _stored_telemetry(scenario)
+        return evidence_bundle(data, config)
 
     @app.get("/incidents")
     def list_incidents(

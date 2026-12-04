@@ -86,6 +86,57 @@ CREATE TABLE IF NOT EXISTS action_executions (
     replay_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (incident_id, idempotency_key)
 );
+-- R7–R9 (Phase 4): one backend per signal, fed by the Collector
+-- pipeline. Spans → the trace backend, logs → the log backend,
+-- counters → the metrics backend. The outbox holds telemetry that
+-- arrived while the Collector was down; it drains with dedupe, so
+-- recovery never double-counts. telemetry_state keeps the
+-- Collector's degraded flag across a restart.
+CREATE TABLE IF NOT EXISTS telemetry_spans (
+    scenario_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    parent_span_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    kind INTEGER NOT NULL DEFAULT 0,
+    service TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    start_ns TEXT NOT NULL DEFAULT '',
+    end_ns TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    sampled INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (scenario_id, span_id)
+);
+CREATE TABLE IF NOT EXISTS telemetry_logs (
+    scenario_id TEXT NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ns TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    trace_id TEXT NOT NULL DEFAULT '',
+    service TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS telemetry_counters (
+    scenario_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    labels_json TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'counter',
+    point_index INTEGER NOT NULL,
+    value REAL,
+    PRIMARY KEY (scenario_id, name, labels_json, point_index)
+);
+CREATE TABLE IF NOT EXISTS telemetry_outbox (
+    dedupe_key TEXT PRIMARY KEY,
+    scenario_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    queued_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS telemetry_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -429,3 +480,226 @@ class SqliteStore:
                    WHERE incident_id = ? AND idempotency_key = ?""",
                 (incident_id, idempotency_key),
             )
+
+    # ------------------------------------------- telemetry (R7–R9)
+    # One backend per signal. Writes are INSERT OR REPLACE on the
+    # natural dedupe key, so re-ingesting a scenario never
+    # double-counts — the same property the outbox drain relies on.
+
+    def store_spans(self, scenario_id: str, spans: list[dict]) -> int:
+        """Store (normalised) spans in the trace backend."""
+        with self._conn:
+            self._conn.executemany(
+                """INSERT OR REPLACE INTO telemetry_spans
+                   (scenario_id, trace_id, span_id, parent_span_id,
+                    name, kind, service, status_code, start_ns, end_ns,
+                    attributes_json, sampled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        scenario_id,
+                        str(s.get("trace_id", "")),
+                        str(s.get("span_id", "")),
+                        str(s.get("parent_span_id", "")),
+                        str(s.get("name", "")),
+                        int(s.get("kind", 0)),
+                        str(s.get("service", "")),
+                        int(s.get("status_code", 0)),
+                        str(s.get("start_ns", "")),
+                        str(s.get("end_ns", "")),
+                        json.dumps(s.get("attributes", {}) or {}),
+                        1 if s.get("sampled", True) else 0,
+                    )
+                    for s in spans
+                ],
+            )
+        return len(spans)
+
+    def get_spans(self, scenario_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM telemetry_spans WHERE scenario_id = ?",
+            (scenario_id,),
+        ).fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            data["attributes"] = json.loads(data.pop("attributes_json") or "{}")
+            data["sampled"] = bool(data.pop("sampled"))
+            out.append(data)
+        return out
+
+    def store_logs(self, scenario_id: str, logs: list[dict]) -> int:
+        """Store log records in the log backend. Logs have no
+        natural id in the fixture, so re-ingest replaces the
+        scenario's rows wholesale (delete + insert, one
+        transaction) — exactly like load_observations."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM telemetry_logs WHERE scenario_id = ?",
+                (scenario_id,),
+            )
+            self._conn.executemany(
+                """INSERT INTO telemetry_logs
+                   (scenario_id, time_ns, severity, body, trace_id,
+                    service, attributes_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        scenario_id,
+                        str(r.get("time_ns", "")),
+                        str(r.get("severity", "")),
+                        str(r.get("body", "")),
+                        str(r.get("trace_id", "")),
+                        str(r.get("service", "")),
+                        json.dumps(r.get("attributes", {}) or {}),
+                    )
+                    for r in logs
+                ],
+            )
+        return len(logs)
+
+    def get_logs(self, scenario_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM telemetry_logs WHERE scenario_id = ? ORDER BY id",
+            (scenario_id,),
+        ).fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            data.pop("id", None)
+            data["attributes"] = json.loads(data.pop("attributes_json") or "{}")
+            out.append(data)
+        return out
+
+    def store_counters(self, scenario_id: str, counters: list[dict]) -> int:
+        """Store counter series points in the metrics backend.
+        A point is keyed by (series, point_index); re-ingest
+        replaces the same points, never duplicates them."""
+        rows = []
+        for series in counters:
+            labels_json = json.dumps(
+                series.get("labels", {}) or {}, sort_keys=True
+            )
+            for index, value in enumerate(series.get("values", [])):
+                rows.append(
+                    (
+                        scenario_id,
+                        str(series.get("name", "")),
+                        labels_json,
+                        str(series.get("type", "counter")),
+                        index,
+                        None if value is None else float(value),
+                    )
+                )
+        with self._conn:
+            self._conn.executemany(
+                """INSERT OR REPLACE INTO telemetry_counters
+                   (scenario_id, name, labels_json, type, point_index, value)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+        return len(rows)
+
+    def get_counters(self, scenario_id: str) -> list[dict]:
+        """Counter series rebuilt from the metrics backend, in the
+        same shape the advanced loader returns."""
+        rows = self._conn.execute(
+            """SELECT name, labels_json, type, point_index, value
+               FROM telemetry_counters WHERE scenario_id = ?
+               ORDER BY name, labels_json, point_index""",
+            (scenario_id,),
+        ).fetchall()
+        series: dict[tuple, dict] = {}
+        for row in rows:
+            key = (row["name"], row["labels_json"], row["type"])
+            entry = series.get(key)
+            if entry is None:
+                entry = {
+                    "name": row["name"],
+                    "labels": json.loads(row["labels_json"] or "{}"),
+                    "type": row["type"],
+                    "values": {},
+                }
+                series[key] = entry
+            entry["values"][int(row["point_index"])] = row["value"]
+        out = []
+        for entry in series.values():
+            points = entry.pop("values")
+            top = max(points) if points else -1
+            entry["values"] = [points.get(i) for i in range(top + 1)]
+            out.append(entry)
+        return out
+
+    def telemetry_counts(self, scenario_id: str) -> dict:
+        counts = {}
+        for table in ("telemetry_spans", "telemetry_logs", "telemetry_counters"):
+            row = self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE scenario_id = ?",
+                (scenario_id,),
+            ).fetchone()
+            counts[table] = int(row["n"])
+        return counts
+
+    def list_telemetry_scenarios(self) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT scenario_id FROM telemetry_counters"
+        ).fetchall()
+        return [row["scenario_id"] for row in rows]
+
+    # -- outbox: telemetry that arrived while the Collector was down.
+
+    def outbox_enqueue(
+        self, dedupe_key: str, scenario_id: str, kind: str, payload: dict
+    ) -> bool:
+        """Queue one item. Returns False when the key is already
+        queued (a duplicate is dropped, never stored twice)."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """INSERT OR IGNORE INTO telemetry_outbox
+                   (dedupe_key, scenario_id, kind, payload_json)
+                   VALUES (?, ?, ?, ?)""",
+                (
+                    dedupe_key,
+                    scenario_id,
+                    kind,
+                    json.dumps(payload),
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def outbox_list(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM telemetry_outbox ORDER BY queued_at"
+        ).fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            data["payload"] = json.loads(data.pop("payload_json") or "{}")
+            out.append(data)
+        return out
+
+    def outbox_drain(self) -> list[dict]:
+        """Take every queued item out of the outbox (one
+        transaction). The caller replays them through the pipeline;
+        the backends dedupe on their natural keys, so a drain after
+        a partial recovery still cannot double-count."""
+        items = self.outbox_list()
+        with self._conn:
+            self._conn.execute("DELETE FROM telemetry_outbox")
+        return items
+
+    # -- collector state (degraded flag survives a restart).
+
+    def set_telemetry_state(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO telemetry_state (key, value)
+                   VALUES (?, ?)""",
+                (key, value),
+            )
+
+    def get_telemetry_state(self, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM telemetry_state WHERE key = ?", (key,)
+        ).fetchone()
+        return row["value"] if row is not None else None
