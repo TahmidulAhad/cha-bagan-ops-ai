@@ -88,6 +88,12 @@ class FixtureLoader:
             "log_lines": data.get("log_lines", []),
             "trace_spans": data.get("trace_spans", []),
             "config_revisions": data.get("config_revisions", []),
+            # Fixture context (Appendix A): decision_time, the declared
+            # emergency pattern, human principals, GitOps controllers and
+            # any prior remediation attempt. R4's safety gate reads it;
+            # a fixture without context behaves as "no controller, no
+            # prior attempt, decision at the end of the window".
+            "context": data.get("context", {}) or {},
         }
 
     @staticmethod

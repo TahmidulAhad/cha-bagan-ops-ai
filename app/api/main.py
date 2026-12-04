@@ -1,27 +1,63 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 2: Judgement 2 / R2+R3).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 3: Judgement 3 / R4+R5+R6).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
-calls the pure core for SLI, burn-rate, attribution and blast-radius
-math, and returns JSON. No decision logic lives here — that is the
-core's job, so the same computation runs identically in tests, in the
-API and in the CLI.
+calls the pure core for SLI, burn-rate, attribution, blast radius,
+remediation plans, the safety gate, idempotent execution and the
+lifecycle, and returns JSON. No decision logic lives here — that is
+the core's job, so the same computation runs identically in tests,
+in the API and in the CLI.
 
-Endpoints
+Endpoints (statement Section 11 suggested API; /approve and /execute
+are aliases of /approvals and /actions)
 ----------
 GET  /health                    liveness + dependency state
+GET  /status                    platform status + incident counts, from
+                                the local store ONLY — readable while
+                                the monitored service is down
+GET  /services                  service directory (owner, edge-path)
+GET  /slo                       objective, window, exclusions, page threshold
+GET  /observations?scenario=A   request observations, metrics, logs,
+                                spans for a window
 GET  /scenarios                 the eight baseline scenarios + load state
 POST /scenarios/{id}/load       load a fixture into SQLite (idempotent)
 GET  /sli?scenario=A            honest SLI with per-exclusion counts
 GET  /burn-rate?scenario=A      burn-rate ladder + page decision
-GET  /attribute?scenario=A      R2 attribution (object/field/values +
-                                evidence links + ruled-out alternatives,
-                                or NEEDS_REVIEW)
+GET  /attribute?scenario=A      R2 attribution
 GET  /blast-radius?scenario=A   R3 blast radius + severity
+POST /incidents                 run the full chain for a scenario
+                                (Observe → Attribute → Decide →
+                                Remediate → Verify); one active
+                                incident per scenario, no duplicates
+GET  /incidents                 list incidents (?status, ?severity,
+                                ?scenario)
+GET  /incidents/{id}            indicator, attribution, evidence,
+                                blast radius, plan, history
+POST /incidents/{id}/attribution confirm a cause, or decline + review
+PATCH /incidents/{id}           change severity (with reason), or move
+                                back to review
+POST /incidents/{id}/plans      create a new ladder plan (re-plan
+                                after a failed verification)
+POST /incidents/{id}/approvals  approve / reject / escalate a plan or
+                                a single action (alias: /approve)
+POST /incidents/{id}/actions    execute an approved action; idempotent
+                                on replay (alias: /execute)
+POST /incidents/{id}/verification record a verified recovery, or return
+                                the incident to planning
+POST /incidents/{id}/closure    close with recovery + budget consumed;
+                                refuses without a verification
+GET  /revisions                 config revisions for a repository path
+GET  /history/{entity_id}       decision history for an incident, plan
+                                or action
 GET  /                          the demo UI (plain HTML/JS)
 
-GET /sli and /burn-rate auto-load the scenario on first use, so the
-demo works with a single request; loading is idempotent, so calling
-them twice changes nothing.
+Errors (Section 12) use {"error": CODE, "message", "detail"}. The
+three 409 cases are distinguishable: APPROVAL_REQUIRED (approval not
+granted), INVALID_TRANSITION (wrong current status),
+RECENT_HUMAN_CHANGE (target changed by a human too recently), plus
+CLOSURE_REQUIRES_VERIFICATION and SELF_HEAL_CONFLICT. Validation
+runs in the Section 12 order: field presence, identifier
+resolution, idempotency, authorisation/approval, state
+preconditions. A replay returns 200 with the original outcome.
 """
 
 from __future__ import annotations
@@ -29,14 +65,71 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..adapters import FixtureError, FixtureLoader, SqliteStore, load_config
-from ..core import assess_blast, attribute, burn as burn_core
+from ..core import (
+    RemediationAction,
+    assess_blast,
+    attribute,
+    build_plan,
+    burn as burn_core,
+)
 from ..core import compute_sli
+from ..core.execute import (
+    STATUS_EXECUTED,
+    STATUS_REPLAYED,
+    execute_action,
+)
+from ..core.incident import (
+    EVENT_ACTION_EXECUTED,
+    EVENT_ACTION_REFUSED,
+    EVENT_ACTION_REPLAYED,
+    EVENT_APPROVAL_REQUESTED,
+    EVENT_CAUSE_ATTRIBUTED,
+    EVENT_CAUSE_DECLINED,
+    EVENT_INCIDENT_DETECTED,
+    EVENT_INCIDENT_ESCALATED,
+    EVENT_INCIDENT_RESOLVED,
+    EVENT_INDICATOR_COMPUTED,
+    EVENT_PLAN_PROPOSED,
+    EVENT_RECOVERY_VERIFIED,
+    EVENT_SEVERITY_CHANGED,
+    STATUS_AWAITING_APPROVAL,
+    STATUS_EXECUTING,
+    STATUS_NEEDS_REVIEW,
+    STATUS_PLANNING,
+    STATUS_RESOLVED,
+    STATUS_VERIFYING,
+    closure_allowed,
+    transition,
+    verify_recovery,
+)
+from ..core.remediate import (
+    ACTION_AUTO,
+    ACTION_HELD,
+    ACTION_REFUSED,
+    PLAN_ESCALATE_ONLY,
+    PLAN_REFUSED,
+    PriorAttempt,
+    post_attempt_indicator,
+)
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+ACTOR_AUTO = "auto-agent"
+APPROVER_ROLE = "on-call (sre-demo)"
+
+
+def _err(status: int, code: str, message: str, detail: str = "") -> HTTPException:
+    return HTTPException(
+        status_code=status,
+        detail={
+            "error": code,
+            "message": message,
+            "detail": detail or message,
+        },
+    )
 
 
 def create_app(
@@ -49,6 +142,218 @@ def create_app(
     store = SqliteStore(db_path)
 
     app = FastAPI(title="CHA-BAGAN OPS AI", version=VERSION)
+    _services_cache: dict = {}
+
+    # ------------------------------------------------------- helpers
+
+    def _event(
+        entity_id: str,
+        event_type: str,
+        actor: str,
+        note: str,
+        data: dict | None = None,
+    ) -> None:
+        store.record_event(entity_id, event_type, actor, note, data or {})
+
+    def _incident_view(incident_id: str) -> dict:
+        incident = store.get_incident(incident_id)
+        if incident is None:
+            raise _err(404, "NOT_FOUND", f"unknown incident {incident_id!r}")
+        return {
+            "id": incident["id"],
+            "scenario_id": incident["scenario_id"],
+            "summary": incident["summary"],
+            "severity": incident["severity"],
+            "severity_reason": incident["severity_reason"],
+            "status": incident["status"],
+            "decision_state": incident["decision_state"],
+            "attribution": incident["attribution"],
+            "blast_radius": incident["blast"],
+            "plan": incident["plan"],
+            "error_budget": {
+                "consumed": incident["error_budget_consumed"],
+                "remaining": incident["error_budget_remaining"],
+            },
+            "failed_verifications": incident["failed_verifications"],
+            "previous_incident_id": incident["previous_incident_id"],
+            "created_at": incident["created_at"],
+            "updated_at": incident["updated_at"],
+            "timezone": {
+                "store": config.timezone.store,
+                "display": config.timezone.display,
+            },
+            "history": store.list_history(incident_id),
+            "executions": store.list_executions(incident_id),
+        }
+
+    def _load_incident(incident_id: str) -> dict:
+        incident = store.get_incident(incident_id)
+        if incident is None:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"unknown incident {incident_id!r}",
+                "The referenced incident does not exist; it is not "
+                "substituted with a valid one.",
+            )
+        return incident
+
+    def _move(incident_id: str, new_status: str, **fields) -> dict:
+        incident = _load_incident(incident_id)
+        try:
+            transition(incident["status"], new_status)
+        except ValueError as exc:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                str(exc),
+                f"The incident is {incident['status']}; the transition "
+                f"to {new_status} is not valid from there. The prior "
+                f"state is retained.",
+            ) from exc
+        return store.update_incident(incident_id, status=new_status, **fields)
+
+    def _action_from_dict(data: dict) -> RemediationAction:
+        from ..core.remediate import GateVerdict
+
+        gate = tuple(
+            GateVerdict(
+                guard=str(v.get("guard", "")),
+                verdict=str(v.get("verdict", "")),
+                reason=str(v.get("reason", "")),
+            )
+            for v in data.get("gate") or []
+        )
+        return RemediationAction(
+            id=str(data.get("id", "")),
+            ladder_level=str(data.get("ladder_level", "")),
+            label=str(data.get("label", "")),
+            target=str(data.get("target", "")),
+            description=str(data.get("description", "")),
+            idempotency=str(data.get("idempotency", "")),
+            reversibility=str(data.get("reversibility", "")),
+            blast_radius=str(data.get("blast_radius", "")),
+            before_value=str(data.get("before_value", "")),
+            after_value=str(data.get("after_value", "")),
+            note=str(data.get("note", "")),
+            gate=gate,
+            status=str(data.get("status", "")),
+            deciding_guard=data.get("deciding_guard"),
+            deciding_reason=str(data.get("deciding_reason", "")),
+            idempotency_key=str(data.get("idempotency_key", "")),
+            approved=bool(data.get("approved", False)),
+            approved_by=str(data.get("approved_by", "")),
+        )
+
+    def _prior_attempts(fixture: dict) -> tuple[PriorAttempt, ...]:
+        """Remediations already tried for this incident, from the
+        fixture's own context (scenario H)."""
+        attempt = (fixture.get("context") or {}).get("remediation_attempt")
+        if not attempt:
+            return ()
+        rate, count = post_attempt_indicator(fixture, attempt)
+        failed = rate is None or rate > config.slo.allowed_error_rate
+        return (
+            PriorAttempt(
+                action=str(attempt.get("action", "")),
+                target=str(attempt.get("target", "")),
+                at=str(attempt.get("at", "")),
+                applied_value=str(attempt.get("applied_value", "")),
+                note=str(attempt.get("note", "")),
+                failed=failed,
+                post_error_rate=rate,
+                post_requests=count,
+            ),
+        )
+
+    def _prior_attempts_from_incident(incident: dict) -> tuple[PriorAttempt, ...]:
+        """Failed attempts for a re-plan: the fixture's own attempt,
+        plus every action the platform already executed for this
+        incident when its verification failed. Tried actions are
+        never re-proposed; actions that were held and never executed
+        stay available."""
+        fixture = fixtures.load_scenario(incident["scenario_id"])
+        attempts = list(_prior_attempts(fixture))
+        if incident["failed_verifications"] > 0:
+            for execution in store.list_executions(incident["id"]):
+                outcome = execution.get("outcome") or {}
+                attempts.append(
+                    PriorAttempt(
+                        action=str(execution.get("action", "")),
+                        target=str(execution.get("target", "")),
+                        at=str(execution.get("executed_at", "")),
+                        applied_value=str(outcome.get("after_value", "")),
+                        note=(
+                            "the platform's own verification failed "
+                            "after this action executed — it is not "
+                            "proposed again"
+                        ),
+                        failed=True,
+                    )
+                )
+        return tuple(attempts)
+
+    def _execute_auto_actions(
+        incident_id: str, plan: dict, actor: str, status: str
+    ) -> list[dict]:
+        """Execute the plan's AUTO actions (never the escalate rung),
+        recording each execution and its history event. An action
+        that already has a recorded execution is skipped, not
+        re-run — its original action_executed event stands. (An
+        explicit retry through POST /actions is a replay and IS
+        recorded as one.)"""
+        executed: list[dict] = []
+        for action_data in plan.get("actions", []):
+            if action_data.get("ladder_level") == "escalate":
+                continue
+            if action_data.get("status") != ACTION_AUTO:
+                continue
+            if store.get_execution(
+                incident_id, str(action_data.get("idempotency_key", ""))
+            ):
+                continue
+            action = _action_from_dict(action_data)
+            result = execute_action(
+                action,
+                action.idempotency_key,
+                actor,
+                store.list_executions(incident_id),
+                status,
+            )
+            if result.status == STATUS_EXECUTED:
+                store.record_execution(
+                    incident_id,
+                    action.idempotency_key,
+                    action.id,
+                    action.ladder_level,
+                    action.target,
+                    actor,
+                    result.outcome or {},
+                )
+                _event(
+                    incident_id,
+                    EVENT_ACTION_EXECUTED,
+                    actor,
+                    result.reason,
+                    {
+                        "plan_id": plan.get("id"),
+                        "action_id": action.id,
+                        "outcome": result.outcome,
+                    },
+                )
+                executed.append(action_data)
+            elif result.status == STATUS_REPLAYED:
+                store.increment_replay(incident_id, action.idempotency_key)
+                _event(
+                    incident_id,
+                    EVENT_ACTION_REPLAYED,
+                    actor,
+                    result.reason,
+                    {"plan_id": plan.get("id"), "action_id": action.id},
+                )
+        return executed
+
+    # ---------------------------------------------- R1/R2 (unchanged)
 
     def ensure_loaded(scenario_id: str) -> dict:
         """Load the fixture into SQLite (idempotent) and compute + persist
@@ -60,7 +365,7 @@ def create_app(
         try:
             fixture = fixtures.load_scenario(scenario_id)
         except FixtureError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
         store.load_observations(
             scenario_id, fixture["title"], fixture["file"], fixture["observations"]
         )
@@ -129,14 +434,13 @@ def create_app(
             "page_decision": decision,
         }
 
-    def judgement2(scenario_id: str) -> tuple[dict, dict]:
-        """(attribution dict, blast dict) for one scenario, via the
-        core. Loads the full fixture (metrics, logs, traces,
-        revisions) — the R1 endpoints only need observations."""
+    def judgement2(scenario_id: str):
+        """(Attribution, BlastResult, SliResult, page decision dict)
+        for one scenario, via the core."""
         try:
             fixture = fixtures.load_scenario(scenario_id)
         except FixtureError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
         sli = compute_sli(
             scenario_id,
             fixture["window_start"],
@@ -161,7 +465,223 @@ def create_app(
             page_threshold=config.tiers[0].threshold,
             allowed_error_rate=config.slo.allowed_error_rate,
         )
-        return result.to_dict(), blast.to_dict()
+        return result, blast, sli, decision
+
+    # ------------------------------------------------- the full chain
+
+    def run_chain(scenario_id: str, actor: str = ACTOR_AUTO) -> dict:
+        """Observe → Attribute → Decide → Remediate → Verify, as far
+        as the platform can go on its own. One active incident per
+        scenario: a second run returns the existing incident instead
+        of duplicating it or looping."""
+        for existing in store.list_incidents(scenario_id=scenario_id):
+            if existing["status"] != STATUS_RESOLVED:
+                return _incident_view(existing["id"])
+        try:
+            fixture = fixtures.load_scenario(scenario_id)
+        except FixtureError as exc:
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
+
+        # Observe (R1).
+        sli = ensure_loaded(scenario_id)
+        burn = burn_payload(scenario_id)
+        attr, blast, _, decision = judgement2(scenario_id)
+
+        number = store.count_incidents_for_scenario(scenario_id) + 1
+        incident_id = f"INC-{scenario_id}-{number:03d}"
+        resolved = [
+            i
+            for i in store.list_incidents(scenario_id=scenario_id)
+            if i["status"] == STATUS_RESOLVED
+        ]
+        budget_total = burn_core.budget_total_failures(config.slo)
+        consumed = int(sli["honest"]["failed"])
+        incident = {
+            "id": incident_id,
+            "scenario_id": scenario_id,
+            "summary": f"{fixture['title']} — {blast.severity_reason}",
+            "severity": blast.severity,
+            "severity_reason": blast.severity_reason,
+            "status": "DETECTED",
+            "decision_state": {
+                "attribution": "pending",
+                "plan": "pending",
+                "verification": "pending",
+                "closure": "pending",
+            },
+            "attribution": {},
+            "blast": {},
+            "plan": {},
+            "error_budget_consumed": consumed,
+            "error_budget_remaining": budget_total - consumed,
+            "failed_verifications": 0,
+            "previous_incident_id": resolved[-1]["id"] if resolved else None,
+        }
+        store.create_incident(incident)
+        _event(
+            incident_id,
+            EVENT_INCIDENT_DETECTED,
+            actor,
+            f"anomaly detected in scenario {scenario_id} "
+            f"({fixture['title']}): honest error rate "
+            f"{sli['honest']['error_rate']:.2%}, page decision "
+            f"{decision['decision']}",
+        )
+        _event(
+            incident_id,
+            EVENT_INDICATOR_COMPUTED,
+            actor,
+            f"honest SLI {sli['honest']['sli']:.4%} "
+            f"({sli['honest']['failed']} failed / "
+            f"{sli['honest']['countable_requests']} countable); "
+            f"burn {burn['burn_rates']['honest_5m_burn']:.1f}x on the "
+            f"5-minute window; error budget consumed {consumed} of "
+            f"{budget_total}",
+            {"sli": sli, "page_decision": decision},
+        )
+        _move(incident_id, "ATTRIBUTING")
+
+        # Attribute (R2) + blast radius (R3).
+        if attr.status == "NEEDS_REVIEW":
+            store.update_incident(
+                incident_id,
+                attribution=attr.to_dict(),
+                blast=blast.to_dict(),
+            )
+            _event(
+                incident_id,
+                EVENT_CAUSE_DECLINED,
+                actor,
+                attr.reason,
+                {"missing": list(attr.missing)},
+            )
+            _move(incident_id, STATUS_NEEDS_REVIEW)
+            return _incident_view(incident_id)
+        store.update_incident(
+            incident_id,
+            attribution=attr.to_dict(),
+            blast=blast.to_dict(),
+        )
+        _event(
+            incident_id,
+            EVENT_CAUSE_ATTRIBUTED,
+            actor,
+            attr.reason,
+            {
+                "object": attr.to_dict()["object"],
+                "change_event": attr.to_dict()["change_event"],
+                "evidence": attr.to_dict()["evidence"],
+                "ruled_out": attr.to_dict()["ruled_out"],
+            },
+        )
+        _event(
+            incident_id,
+            EVENT_SEVERITY_CHANGED,
+            actor,
+            f"severity {blast.severity}: {blast.severity_reason}",
+        )
+        _move(incident_id, "ATTRIBUTED")
+        _move(incident_id, STATUS_PLANNING)
+
+        # Decide (R4): ladder plan + safety gate.
+        priors = _prior_attempts(fixture)
+        plan = build_plan(
+            f"PLAN-{incident_id}",
+            incident_id,
+            attr,
+            blast,
+            fixture,
+            config,
+            priors,
+        )
+        store.update_incident(incident_id, plan=plan.to_dict())
+        _event(
+            incident_id,
+            EVENT_PLAN_PROPOSED,
+            actor,
+            f"plan {plan.id}: "
+            + ", ".join(
+                f"{a.ladder_level} ({a.status})" for a in plan.actions
+            ),
+            {"plan": plan.to_dict()},
+        )
+
+        # Remediate (R5): a refused or escalate-only plan stops here.
+        if plan.escalate:
+            for action in plan.actions:
+                if action.status == ACTION_REFUSED:
+                    _event(
+                        incident_id,
+                        EVENT_ACTION_REFUSED,
+                        actor,
+                        action.deciding_reason,
+                        {"plan_id": plan.id, "action_id": action.id},
+                    )
+            _move(incident_id, "ESCALATED")
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                plan.escalate_reason,
+                {"evidence_bundle": list(plan.evidence_bundle)},
+            )
+            return _incident_view(incident_id)
+
+        executed = _execute_auto_actions(
+            incident_id, plan.to_dict(), actor, STATUS_PLANNING
+        )
+        held = [
+            a
+            for a in plan.actions
+            if a.ladder_level != "escalate" and a.status == ACTION_HELD
+        ]
+        if held:
+            _move(incident_id, STATUS_AWAITING_APPROVAL)
+            _event(
+                incident_id,
+                EVENT_APPROVAL_REQUESTED,
+                actor,
+                "approval required for: "
+                + ", ".join(
+                    f"{a.ladder_level} ({a.deciding_reason})" for a in held
+                ),
+                {
+                    "plan_id": plan.id,
+                    "actions": [a.id for a in held],
+                    "approver_role": APPROVER_ROLE,
+                },
+            )
+        else:
+            _move(incident_id, STATUS_EXECUTING)
+            _move(incident_id, STATUS_VERIFYING)
+        return _incident_view(incident_id)
+
+    def _service_directory() -> dict:
+        """The service directory, from the fixtures' own context
+        (union across A–H, cached)."""
+        if _services_cache.get("services"):
+            return _services_cache
+        services: dict[str, dict] = {}
+        edge_path: list = []
+        for meta in fixtures.list_scenarios():
+            try:
+                fixture = fixtures.load_scenario(meta["id"])
+            except FixtureError:
+                continue
+            context = fixture.get("context") or {}
+            for service in context.get("services") or []:
+                services[str(service.get("id", ""))] = {
+                    "id": str(service.get("id", "")),
+                    "owner": str(service.get("owner", "")),
+                    "edge_path": bool(service.get("edge_path", False)),
+                }
+            if not edge_path and context.get("edge_path"):
+                edge_path = list(context["edge_path"])
+        result = {"services": list(services.values()), "edge_path": edge_path}
+        _services_cache.update(result)
+        return result
+
+    # ------------------------------------------------------- endpoints
 
     @app.get("/health")
     def health() -> dict:
@@ -169,7 +689,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 2 — Judgement 2 (R2+R3)",
+            "phase": "Phase 3 — Judgement 3 (R4+R5+R6)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -177,6 +697,102 @@ def create_app(
             },
             "db": "ok",
             "scenarios_loaded": len(store.list_loaded_scenarios()),
+        }
+
+    @app.get("/status")
+    def status() -> dict:
+        """The platform's own status, from the local store ONLY.
+        It stays readable while the monitored service is down —
+        a monitoring system that dies with the thing it monitors
+        is not a monitoring system (R6)."""
+        incidents = store.list_incidents()
+        by_status: dict[str, int] = {}
+        for incident in incidents:
+            by_status[incident["status"]] = (
+                by_status.get(incident["status"], 0) + 1
+            )
+        return {
+            "status": "ok",
+            "service": "cha-bagan-ops",
+            "version": VERSION,
+            "phase": "Phase 3 — Judgement 3 (R4+R5+R6)",
+            "db": "ok",
+            "timezone": {
+                "store": config.timezone.store,
+                "display": config.timezone.display,
+            },
+            "incidents": {"total": len(incidents), "by_status": by_status},
+            "history_events": store.count_history(),
+            "monitored_service": {
+                "note": (
+                    "This status is served from the local store only "
+                    "and never calls the monitored service, so it "
+                    "stays readable while the monitored service is "
+                    "down."
+                ),
+            },
+        }
+
+    @app.get("/services")
+    def services() -> dict:
+        return _service_directory()
+
+    @app.get("/slo")
+    def slo() -> dict:
+        return {
+            "service": config.slo.service,
+            "measured_at": "gateway-edge",
+            "objective": config.slo.objective,
+            "allowed_error_rate": config.slo.allowed_error_rate,
+            "window_days": config.slo.budget_window_days,
+            "request_rate_per_second": config.slo.request_rate_per_second,
+            "exclusions": {
+                "canary": config.exclusions.canary,
+                "mesh_rate_limited": config.exclusions.mesh_rate_limited,
+                "retried_attempts": config.exclusions.retried_attempts,
+            },
+            "page_threshold": config.tiers[0].threshold,
+            "tiers": [
+                {
+                    "name": tier.name,
+                    "long_window": tier.long_window,
+                    "short_window": tier.short_window,
+                    "threshold": tier.threshold,
+                }
+                for tier in config.tiers
+            ],
+            "timezone": {
+                "store": config.timezone.store,
+                "display": config.timezone.display,
+            },
+        }
+
+    @app.get("/observations")
+    def observations(scenario: str = "A", limit: int = 100) -> dict:
+        try:
+            fixture = fixtures.load_scenario(scenario)
+        except FixtureError as exc:
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
+        rows = fixture["observations"]
+        return {
+            "scenario_id": scenario,
+            "window": {
+                "start": fixture["window_start"],
+                "end": fixture["window_end"],
+            },
+            "counts": {
+                "observations": len(rows),
+                "metric_series": len(fixture["metric_series"]),
+                "log_lines": len(fixture["log_lines"]),
+                "trace_spans": len(fixture["trace_spans"]),
+                "config_revisions": len(fixture["config_revisions"]),
+            },
+            "observations": rows[: max(0, limit)],
+            "observations_truncated": len(rows) > max(0, limit),
+            "metric_series": fixture["metric_series"],
+            "log_lines": fixture["log_lines"],
+            "trace_spans": fixture["trace_spans"],
+            "config_revisions": fixture["config_revisions"],
         }
 
     @app.get("/scenarios")
@@ -207,13 +823,622 @@ def create_app(
 
     @app.get("/attribute")
     def attribute_endpoint(scenario: str = "A") -> dict:
-        result, _ = judgement2(scenario)
-        return result
+        result, _, _, _ = judgement2(scenario)
+        return result.to_dict()
 
     @app.get("/blast-radius")
     def blast_radius_endpoint(scenario: str = "A") -> dict:
-        _, blast = judgement2(scenario)
-        return blast
+        _, blast, _, _ = judgement2(scenario)
+        return blast.to_dict()
+
+    @app.get("/revisions")
+    def revisions(
+        scenario: str = "A",
+        path: str | None = None,
+        repository: str | None = None,
+        object_name: str | None = None,
+    ) -> dict:
+        """Configuration revisions for a repository path, with
+        author and message (Section 11)."""
+        try:
+            fixture = fixtures.load_scenario(scenario)
+        except FixtureError as exc:
+            raise _err(404, "NOT_FOUND", str(exc)) from exc
+        found = []
+        for revision in fixture["config_revisions"]:
+            if path and revision.get("path") != path:
+                continue
+            if repository and revision.get("repository") != repository:
+                continue
+            if object_name and revision.get("object_name") != object_name:
+                continue
+            found.append(revision)
+        return {"scenario_id": scenario, "revisions": found}
+
+    @app.get("/incidents")
+    def list_incidents(
+        status: str | None = None,
+        severity: str | None = None,
+        scenario: str | None = None,
+    ) -> dict:
+        items = store.list_incidents(
+            status=status, severity=severity, scenario_id=scenario
+        )
+        return {
+            "incidents": [
+                {
+                    "id": item["id"],
+                    "scenario_id": item["scenario_id"],
+                    "summary": item["summary"],
+                    "severity": item["severity"],
+                    "status": item["status"],
+                    "created_at": item["created_at"],
+                }
+                for item in items
+            ]
+        }
+
+    @app.post("/incidents")
+    def create_incident(body: dict):
+        scenario = str(body.get("scenario", "") or "")
+        if not scenario:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'scenario' is required",
+                "Send {'scenario': 'A'} — one of A–H.",
+            )
+        actor = str(body.get("actor") or ACTOR_AUTO)
+        existing = [
+            i
+            for i in store.list_incidents(scenario_id=scenario)
+            if i["status"] != STATUS_RESOLVED
+        ]
+        if existing:
+            view = _incident_view(existing[0]["id"])
+            view["existing"] = True
+            return view
+        view = run_chain(scenario, actor)
+        view["existing"] = False
+        return JSONResponse(status_code=201, content=view)
+
+    @app.get("/incidents/{incident_id}")
+    def get_incident(incident_id: str) -> dict:
+        return _incident_view(incident_id)
+
+    @app.post("/incidents/{incident_id}/attribution")
+    def attribution_decision(incident_id: str, body: dict) -> dict:
+        """Confirm an attributed cause, or decline and request
+        review (Section 11)."""
+        decision = str(body.get("decision", "") or "")
+        actor = str(body.get("actor") or "sre-demo")
+        note = str(body.get("note", "") or "")
+        if decision not in ("confirm", "decline"):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'decision' must be 'confirm' or 'decline'",
+            )
+        incident = _load_incident(incident_id)
+        if incident["status"] in ("DETECTED", "ATTRIBUTING"):
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                f"no attribution exists yet: the incident is "
+                f"{incident['status']}",
+            )
+        if incident["status"] == STATUS_RESOLVED:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                "the incident is RESOLVED; reopen it before "
+                "re-attributing",
+            )
+        decision_state = dict(incident["decision_state"])
+        if decision == "confirm":
+            decision_state["attribution"] = "confirmed"
+            store.update_incident(incident_id, decision_state=decision_state)
+            _event(
+                incident_id,
+                EVENT_CAUSE_ATTRIBUTED,
+                actor,
+                f"operator confirmed the attributed cause"
+                + (f": {note}" if note else ""),
+            )
+        else:
+            decision_state["attribution"] = "declined"
+            store.update_incident(incident_id, decision_state=decision_state)
+            _event(
+                incident_id,
+                EVENT_CAUSE_DECLINED,
+                actor,
+                f"operator declined the attribution"
+                + (f": {note}" if note else ""),
+            )
+            try:
+                _move(incident_id, STATUS_NEEDS_REVIEW)
+            except HTTPException:
+                pass  # already in NEEDS_REVIEW or ESCALATED: keep it
+        return _incident_view(incident_id)
+
+    @app.patch("/incidents/{incident_id}")
+    def patch_incident(incident_id: str, body: dict) -> dict:
+        """Change severity with a reason, or move an incident back
+        to review (Section 11)."""
+        actor = str(body.get("actor") or "sre-demo")
+        incident = _load_incident(incident_id)
+        if "severity" in body:
+            severity = str(body.get("severity", ""))
+            reason = str(body.get("reason", "") or "")
+            if severity not in ("SEV-1", "SEV-2", "SEV-3", "UNATTRIBUTED"):
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    "field 'severity' must be SEV-1, SEV-2, SEV-3 or "
+                    "UNATTRIBUTED",
+                )
+            if not reason:
+                raise _err(
+                    422,
+                    "INVALID_INPUT",
+                    "field 'reason' is required when changing severity",
+                )
+            store.update_incident(
+                incident_id, severity=severity, severity_reason=reason
+            )
+            _event(
+                incident_id,
+                EVENT_SEVERITY_CHANGED,
+                actor,
+                f"severity changed to {severity}: {reason}",
+            )
+            return _incident_view(incident_id)
+        if body.get("status") == STATUS_NEEDS_REVIEW:
+            _event(
+                incident_id,
+                EVENT_CAUSE_DECLINED,
+                actor,
+                "operator moved the incident back to review",
+            )
+            _move(incident_id, STATUS_NEEDS_REVIEW)
+            return _incident_view(incident_id)
+        raise _err(
+            422,
+            "INVALID_INPUT",
+            "PATCH needs 'severity' + 'reason', or "
+            "'status': 'NEEDS_REVIEW'",
+        )
+
+    @app.post("/incidents/{incident_id}/plans")
+    def create_plan(incident_id: str, body: dict) -> dict:
+        """Create a remediation plan from the recovery ladder
+        (Section 11) — the re-plan after a failed verification.
+        Actions that already failed are never re-proposed."""
+        actor = str(body.get("actor") or "sre-demo")
+        incident = _load_incident(incident_id)
+        if incident["status"] not in (STATUS_PLANNING, "ATTRIBUTED"):
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                f"cannot create a plan while the incident is "
+                f"{incident['status']}; a plan is created from "
+                f"PLANNING (after a failed verification) or ATTRIBUTED",
+            )
+        if incident["status"] == "ATTRIBUTED":
+            _move(incident_id, STATUS_PLANNING)
+            incident = _load_incident(incident_id)
+        fixture = fixtures.load_scenario(incident["scenario_id"])
+        attr, blast, _, _ = judgement2(incident["scenario_id"])
+        priors = _prior_attempts_from_incident(incident)
+        plan = build_plan(
+            f"PLAN-{incident_id}-{store.count_history() + 1}",
+            incident_id,
+            attr,
+            blast,
+            fixture,
+            config,
+            priors,
+        )
+        store.update_incident(incident_id, plan=plan.to_dict())
+        _event(
+            incident_id,
+            EVENT_PLAN_PROPOSED,
+            actor,
+            f"re-plan {plan.id}: "
+            + ", ".join(f"{a.ladder_level} ({a.status})" for a in plan.actions),
+            {"plan": plan.to_dict()},
+        )
+        if plan.escalate:
+            for action in plan.actions:
+                if action.status == ACTION_REFUSED:
+                    _event(
+                        incident_id,
+                        EVENT_ACTION_REFUSED,
+                        actor,
+                        action.deciding_reason,
+                        {"plan_id": plan.id, "action_id": action.id},
+                    )
+            _move(incident_id, "ESCALATED")
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                plan.escalate_reason,
+                {"evidence_bundle": list(plan.evidence_bundle)},
+            )
+        return _incident_view(incident_id)
+
+    def _approve(incident_id: str, body: dict) -> dict:
+        """Approve / reject / escalate a plan or a single action."""
+        decision = str(body.get("decision", "") or "")
+        actor = str(body.get("actor") or "sre-demo")
+        action_id = body.get("action_id")
+        note = str(body.get("note", "") or "")
+        if decision not in ("approve", "reject", "escalate"):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'decision' must be 'approve', 'reject' or "
+                "'escalate'",
+            )
+        incident = _load_incident(incident_id)
+        if incident["status"] != STATUS_AWAITING_APPROVAL:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                f"nothing awaits approval: the incident is "
+                f"{incident['status']}",
+                "Approvals are decided from AWAITING_APPROVAL.",
+            )
+        plan = dict(incident["plan"] or {})
+        actions = plan.get("actions", [])
+        if decision == "escalate":
+            decision_state = dict(incident["decision_state"])
+            decision_state["plan"] = "escalated"
+            store.update_incident(incident_id, decision_state=decision_state)
+            _move(incident_id, "ESCALATED")
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                f"operator escalated the plan"
+                + (f": {note}" if note else ""),
+            )
+            return _incident_view(incident_id)
+        if decision == "reject":
+            targets = [
+                a
+                for a in actions
+                if a.get("status") == ACTION_HELD
+                and (action_id is None or a.get("id") == action_id)
+            ]
+            for target in targets:
+                target["status"] = ACTION_REFUSED
+                target["deciding_reason"] = (
+                    f"rejected by {actor}" + (f": {note}" if note else "")
+                )
+                _event(
+                    incident_id,
+                    EVENT_ACTION_REFUSED,
+                    actor,
+                    f"plan action {target['ladder_level']} rejected by "
+                    f"{actor}" + (f": {note}" if note else ""),
+                    {"plan_id": plan.get("id"), "action_id": target["id"]},
+                )
+            decision_state = dict(incident["decision_state"])
+            decision_state["plan"] = "rejected"
+            plan["approval_state"] = "rejected"
+            store.update_incident(
+                incident_id, plan=plan, decision_state=decision_state
+            )
+            _move(incident_id, STATUS_NEEDS_REVIEW)
+            return _incident_view(incident_id)
+        # approve: held actions (all, or the named one).
+        targets = [
+            a
+            for a in actions
+            if a.get("status") == ACTION_HELD
+            and a.get("ladder_level") != "escalate"
+            and (action_id is None or a.get("id") == action_id)
+        ]
+        if not targets:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"no held action {action_id!r} awaits approval on "
+                f"this incident",
+            )
+        for target in targets:
+            target["approved"] = True
+            target["approved_by"] = actor
+            target["status"] = ACTION_AUTO
+        remaining_held = [
+            a
+            for a in actions
+            if a.get("status") == ACTION_HELD
+            and a.get("ladder_level") != "escalate"
+        ]
+        decision_state = dict(incident["decision_state"])
+        decision_state["plan"] = (
+            "approved" if not remaining_held else "partially_approved"
+        )
+        plan["approval_state"] = (
+            "approved" if not remaining_held else "awaiting_approval"
+        )
+        store.update_incident(
+            incident_id, plan=plan, decision_state=decision_state
+        )
+        if remaining_held:
+            return _incident_view(incident_id)
+        _move(incident_id, STATUS_EXECUTING)
+        _execute_auto_actions(incident_id, plan, actor, STATUS_EXECUTING)
+        _move(incident_id, STATUS_VERIFYING)
+        return _incident_view(incident_id)
+
+    @app.post("/incidents/{incident_id}/approvals")
+    def approvals(incident_id: str, body: dict) -> dict:
+        return _approve(incident_id, body)
+
+    @app.post("/incidents/{incident_id}/approve")
+    def approve_alias(incident_id: str, body: dict) -> dict:
+        return _approve(
+            incident_id, {"decision": "approve", **(body or {})}
+        )
+
+    def _act(incident_id: str, body: dict) -> dict:
+        """Execute one approved action. Validation order (§12):
+        fields → identifiers → idempotency → approval → state."""
+        action_id = body.get("action_id")
+        key = body.get("idempotency_key")
+        actor = str(body.get("actor") or ACTOR_AUTO)
+        if not action_id or not key:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "fields 'action_id' and 'idempotency_key' are required",
+            )
+        incident = _load_incident(incident_id)
+        plan = incident.get("plan") or {}
+        action_data = next(
+            (a for a in plan.get("actions", []) if a.get("id") == action_id),
+            None,
+        )
+        if action_data is None:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"unknown action {action_id!r} on incident "
+                f"{incident_id!r}",
+                "The referenced action does not exist on this plan.",
+            )
+        # Idempotency BEFORE approval and state (§12).
+        prior = store.get_execution(incident_id, str(key))
+        if prior is not None:
+            store.increment_replay(incident_id, str(key))
+            _event(
+                incident_id,
+                EVENT_ACTION_REPLAYED,
+                actor,
+                f"replay of idempotency key {key}: the action was "
+                f"already applied at {prior['executed_at']}; "
+                f"returning the original outcome, no additional effect",
+                {"plan_id": plan.get("id"), "action_id": action_id},
+            )
+            return {
+                "status": STATUS_REPLAYED,
+                "action_id": action_id,
+                "idempotency_key": key,
+                "outcome": prior["outcome"],
+                "replay_of": prior["executed_at"],
+                "reason": "replay: original outcome returned, no double effect",
+            }
+        action = _action_from_dict(action_data)
+        result = execute_action(
+            action,
+            str(key),
+            actor,
+            store.list_executions(incident_id),
+            incident["status"],
+        )
+        if result.status != STATUS_EXECUTED:
+            _event(
+                incident_id,
+                EVENT_ACTION_REFUSED,
+                actor,
+                result.reason,
+                {"plan_id": plan.get("id"), "action_id": action_id},
+            )
+            raise _err(
+                409,
+                result.error_code or "INVALID_TRANSITION",
+                result.reason,
+            )
+        store.record_execution(
+            incident_id,
+            str(key),
+            action.id,
+            action.ladder_level,
+            action.target,
+            actor,
+            result.outcome or {},
+        )
+        _event(
+            incident_id,
+            EVENT_ACTION_EXECUTED,
+            actor,
+            result.reason,
+            {
+                "plan_id": plan.get("id"),
+                "action_id": action.id,
+                "outcome": result.outcome,
+            },
+        )
+        return {
+            "status": STATUS_EXECUTED,
+            "action_id": action.id,
+            "idempotency_key": key,
+            "outcome": result.outcome,
+            "reason": result.reason,
+        }
+
+    @app.post("/incidents/{incident_id}/actions")
+    def actions(incident_id: str, body: dict) -> dict:
+        return _act(incident_id, body)
+
+    @app.post("/incidents/{incident_id}/execute")
+    def execute_alias(incident_id: str, body: dict) -> dict:
+        return _act(incident_id, body)
+
+    @app.post("/incidents/{incident_id}/verification")
+    def verification(incident_id: str, body: dict) -> dict:
+        """Record a verified recovery, or return the incident to
+        planning. The caller supplies the post-action observation
+        window (in production: fresh live telemetry); the platform
+        recomputes the honest indicator on it and compares it with
+        the objective. A successful action is not a recovery."""
+        actor = str(body.get("actor") or "sre-demo")
+        observations = body.get("observations")
+        if not isinstance(observations, list) or not observations:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'observations' is required: a post-action "
+                "observation window (named-field rows, as in the "
+                "fixtures)",
+            )
+        incident = _load_incident(incident_id)
+        if incident["status"] != STATUS_VERIFYING:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                f"cannot verify while the incident is "
+                f"{incident['status']}; verification happens from "
+                f"VERIFYING, after an action executed",
+            )
+        window_start = str(body.get("window_start") or "post-action")
+        window_end = str(body.get("window_end") or "post-action")
+        try:
+            sli = compute_sli(
+                incident_id, window_start, window_end,
+                observations, config.exclusions,
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            raise _err(
+                422, "INVALID_INPUT", f"observations are malformed: {exc}"
+            ) from exc
+        recovered, reason = verify_recovery(
+            sli.honest_error_rate, config.slo.allowed_error_rate
+        )
+        source = str(body.get("source") or "operator-supplied")
+        if recovered:
+            decision_state = dict(incident["decision_state"])
+            decision_state["verification"] = "recovered"
+            store.update_incident(incident_id, decision_state=decision_state)
+            _event(
+                incident_id,
+                EVENT_RECOVERY_VERIFIED,
+                actor,
+                reason,
+                {
+                    "post_action_sli": sli.to_dict(),
+                    "source": source,
+                },
+            )
+            return _incident_view(incident_id)
+        failed = int(incident["failed_verifications"]) + 1
+        decision_state = dict(incident["decision_state"])
+        decision_state["verification"] = "failed"
+        if failed >= config.remediation.max_failed_verifications:
+            store.update_incident(
+                incident_id,
+                failed_verifications=failed,
+                decision_state=decision_state,
+            )
+            _move(incident_id, "ESCALATED")
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                f"verification failed {failed} times: {reason} — "
+                f"escalating rather than looping",
+                {"post_action_sli": sli.to_dict(), "source": source},
+            )
+        else:
+            store.update_incident(
+                incident_id,
+                failed_verifications=failed,
+                decision_state=decision_state,
+            )
+            _event(
+                incident_id,
+                EVENT_INDICATOR_COMPUTED,
+                actor,
+                f"verification failed ({failed} of "
+                f"{config.remediation.max_failed_verifications}): "
+                f"{reason} — returning to PLANNING with a recorded "
+                f"reason; a new plan is required, the failed action "
+                f"is not re-proposed",
+                {"post_action_sli": sli.to_dict(), "source": source},
+            )
+            _move(incident_id, STATUS_PLANNING)
+        return _incident_view(incident_id)
+
+    @app.post("/incidents/{incident_id}/closure")
+    def closure(incident_id: str, body: dict) -> dict:
+        """Close the incident, stating the recovery and the budget
+        consumed. Refuses if no verification is recorded (R6)."""
+        actor = str(body.get("actor") or "sre-demo")
+        note = str(body.get("note", "") or "")
+        incident = _load_incident(incident_id)
+        verified = incident["decision_state"].get("verification") == "recovered"
+        allowed, reason = closure_allowed(incident["status"], verified)
+        if not allowed:
+            _event(
+                incident_id,
+                EVENT_ACTION_REFUSED,
+                actor,
+                f"closure refused: {reason}",
+            )
+            raise _err(
+                409,
+                "CLOSURE_REQUIRES_VERIFICATION",
+                reason,
+                "Record a verified recovery first "
+                "(POST /incidents/{id}/verification).",
+            )
+        decision_state = dict(incident["decision_state"])
+        decision_state["closure"] = "granted"
+        store.update_incident(incident_id, decision_state=decision_state)
+        _move(incident_id, STATUS_RESOLVED)
+        budget_total = burn_core.budget_total_failures(config.slo)
+        _event(
+            incident_id,
+            EVENT_INCIDENT_RESOLVED,
+            actor,
+            f"closed by {actor}"
+            + (f": {note}" if note else "")
+            + f" — recovery verified; error budget consumed "
+            f"{incident['error_budget_consumed']} of {budget_total} "
+            f"({incident['error_budget_consumed'] / budget_total:.2%} "
+            f"of the 30-day budget)",
+            {
+                "error_budget_consumed": incident["error_budget_consumed"],
+                "error_budget_remaining": incident["error_budget_remaining"],
+            },
+        )
+        return _incident_view(incident_id)
+
+    @app.get("/history/{entity_id}")
+    def history(entity_id: str) -> dict:
+        """Decision history for an incident, plan or action."""
+        events = store.list_history(entity_id)
+        if not events and store.get_incident(entity_id) is None:
+            raise _err(
+                404,
+                "NOT_FOUND",
+                f"unknown incident, plan or action {entity_id!r}",
+            )
+        return {"entity_id": entity_id, "events": events}
 
     ui_dir = Path(__file__).resolve().parent.parent / "ui"
     if ui_dir.is_dir():

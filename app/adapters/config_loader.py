@@ -10,7 +10,17 @@ from pathlib import Path
 
 import yaml
 
-from ..core.config import ExclusionConfig, PlatformConfig, SloConfig, Tier
+from ..core.config import (
+    ExclusionConfig,
+    LadderLevel,
+    PlatformConfig,
+    RemediationConfig,
+    SafetyConfig,
+    SelfHealController,
+    SloConfig,
+    Tier,
+    TimezoneConfig,
+)
 
 
 class ConfigError(ValueError):
@@ -64,6 +74,61 @@ def load_config(path: str | Path) -> PlatformConfig:
         raise ConfigError("config.yaml: burn_rate.tiers must list at least one tier")
 
     long_raw = raw.get("long_window_assumption", {})
+
+    rem_raw = raw.get("remediation", {})
+    ladder = []
+    for item in rem_raw.get("ladder", []):
+        try:
+            ladder.append(
+                LadderLevel(
+                    level=str(item["level"]),
+                    label=str(item.get("label", item["level"])),
+                    idempotency=str(item.get("idempotency", "idempotent")),
+                    reversibility=str(item.get("reversibility", "reversible")),
+                    blast_radius=str(item.get("blast_radius", "route")),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"config.yaml: bad remediation ladder entry {item!r}: {exc}"
+            ) from exc
+    remediation = RemediationConfig(
+        sync_window_minutes=int(rem_raw.get("sync_window_minutes", 5)),
+        autonomy_level=str(rem_raw.get("autonomy_level", "L2")),
+        max_failed_verifications=int(rem_raw.get("max_failed_verifications", 2)),
+        ladder=tuple(ladder),
+    )
+
+    safety_raw = raw.get("safety", {})
+    controllers = []
+    for item in safety_raw.get("self_heal_controllers", []):
+        try:
+            controllers.append(
+                SelfHealController(
+                    name=str(item["name"]),
+                    path=str(item["path"]),
+                    self_heal=bool(item.get("self_heal", True)),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"config.yaml: bad safety.self_heal_controllers entry {item!r}: {exc}"
+            ) from exc
+    safety = SafetyConfig(
+        human_change_hold_minutes=int(
+            safety_raw.get("human_change_hold_minutes", 30)
+        ),
+        emergency_pattern=str(
+            safety_raw.get("emergency_pattern", "^EMERGENCY-")
+        ),
+        self_heal_controllers=tuple(controllers),
+    )
+
+    tz_raw = raw.get("timezone", {})
+    timezone = TimezoneConfig(
+        store=str(tz_raw.get("store", "UTC")),
+        display=str(tz_raw.get("display", "+06:00")),
+    )
     return PlatformConfig(
         slo=slo,
         exclusions=exclusions,
@@ -71,4 +136,7 @@ def load_config(path: str | Path) -> PlatformConfig:
         long_window_prior=str(long_raw.get("prior", "clean")),
         long_window_note=str(long_raw.get("note", "")),
         page_rule=str(raw.get("page_decision", {}).get("rule", "long_and_short")),
+        remediation=remediation,
+        safety=safety,
+        timezone=timezone,
     )

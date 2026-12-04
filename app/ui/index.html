@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CHA-BAGAN OPS AI — Judgement 2 (R2+R3)</title>
+<title>CHA-BAGAN OPS AI — Judgement 3 (R4+R5+R6)</title>
 <style>
   :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
           --red:#f87171; --green:#4ade80; --amber:#facc15; --blue:#60a5fa; }
@@ -45,8 +45,8 @@
 </head>
 <body>
 <header>
-  <h1>CHA-BAGAN OPS AI — Judgement 2: What broke, and how bad is it?</h1>
-  <p>Kolapata Pay · payments-api · honest SLI (R1) + attribution (R2) + blast radius &amp; severity (R3) · Phase 2</p>
+  <h1>CHA-BAGAN OPS AI — Judgement 3: Can it be fixed, or does a human own it?</h1>
+  <p>Kolapata Pay · payments-api · honest SLI (R1) + attribution (R2) + blast radius &amp; severity (R3) + recovery ladder, safety gate, idempotent execution &amp; closure (R4–R6) · Phase 3</p>
 </header>
 <main>
   <div class="warn"><strong>Official organizer fixtures (corrected reading)</strong> — from
@@ -92,6 +92,18 @@
       <thead><tr><th>Alternative</th><th>Why it is ruled out</th></tr></thead>
       <tbody id="ruledOutBody"></tbody>
     </table>
+  </div>
+
+  <div class="card">
+    <h2>Judgement 3 — decide, remediate, verify (R4–R6)</h2>
+    <p class="note">Runs the full chain for the selected scenario: observe → attribute → decide (recovery ladder + safety gate) → remediate (idempotent execution) → verify → close. One active incident per scenario; a second run returns the same incident instead of looping.</p>
+    <p><button id="runChainBtn" style="background:var(--blue);color:#0f172a;border:none;border-radius:8px;padding:10px 18px;cursor:pointer;font-size:14px;font-weight:700;">Run the full chain</button>
+    <span class="sub" id="incidentId">—</span></p>
+    <div id="incidentBox">
+      <div class="sub">No incident yet for this scenario — run the chain.</div>
+    </div>
+    <div id="planBox"></div>
+    <div id="historyBox"></div>
   </div>
 
   <div class="row">
@@ -231,10 +243,90 @@ async function render() {
       "<tr><td colspan='7' class='note'>" + t.reason + "</td></tr>"
     ).join("");
     $("assumptionNote").textContent = "Assumption: " + br.long_window_assumption.detail;
+    await loadIncident(false);
   } catch (e) {
     $("err").textContent = "Could not load scenario " + current + ": " + e.message;
   }
 }
+
+let currentIncident = null;
+
+function esc(s) { return String(s === null || s === undefined ? "—" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+
+async function loadIncident(create) {
+  try {
+    let inc = null;
+    if (create) {
+      const r = await fetch("/incidents", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: current, actor: "demo-operator" }) });
+      if (!r.ok) throw new Error("chain " + r.status);
+      inc = await r.json();
+    } else {
+      const r = await fetch("/incidents?scenario=" + current);
+      const data = await r.json();
+      if (!data.incidents.length) { currentIncident = null; $("incidentBox").innerHTML = '<div class="sub">No incident yet for this scenario — run the chain.</div>'; $("planBox").innerHTML = ""; $("historyBox").innerHTML = ""; $("incidentId").textContent = "—"; return; }
+      const detail = await fetch("/incidents/" + data.incidents[data.incidents.length - 1].id);
+      inc = await detail.json();
+    }
+    currentIncident = inc;
+    $("incidentId").textContent = inc.id + " · " + inc.status + " · " + inc.severity;
+    const badge = inc.status === "RESOLVED" ? "nopage" : inc.status === "ESCALATED" ? "page" : "fire";
+    $("incidentBox").innerHTML =
+      '<p><span class="badge ' + badge + '">' + esc(inc.status) + '</span> ' +
+      '<span class="badge nopage">' + esc(inc.severity) + '</span></p>' +
+      '<p class="note">' + esc(inc.summary || "") + '</p>' +
+      '<p class="note">Error budget consumed: ' + inc.error_budget.consumed + ' / remaining ' + inc.error_budget.remaining + '. ' +
+      'Decision state: attribution ' + esc(inc.decision_state.attribution) + ' · plan ' + esc(inc.decision_state.plan) +
+      ' · verification ' + esc(inc.decision_state.verification) + ' · closure ' + esc(inc.decision_state.closure) + '.</p>' +
+      (inc.plan && inc.plan.escalate ? '<p class="note"><strong>Escalated:</strong> ' + esc(inc.plan.escalate_reason || "") + '</p>' : "") +
+      '<p>' +
+      (inc.status === "AWAITING_APPROVAL" ? '<button onclick="approveIncident()" style="background:var(--green);color:#0f172a;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:700;">Approve plan</button> ' : "") +
+      (inc.status === "VERIFYING" ? '<button onclick="verifyIncident()" style="background:var(--blue);color:#0f172a;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:700;">Verify (simulated clean window)</button> ' : "") +
+      (inc.status === "VERIFYING" ? '<button onclick="closeIncident()" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;">Close incident</button>' : "") +
+      '</p>';
+    const plan = inc.plan || {};
+    $("planBox").innerHTML = plan.actions ? (
+      '<h2 style="margin:16px 0 10px;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Remediation plan — ' + esc(plan.id || "") + ' · ' + esc(plan.approval_state || "") + '</h2>' +
+      '<table><thead><tr><th>Ladder</th><th>Action</th><th>Target</th><th>Class</th><th>Gate</th><th>Status</th></tr></thead><tbody>' +
+      plan.actions.map(a =>
+        "<tr><td>" + esc(a.ladder_level) + "</td><td>" + esc(a.label) + "</td><td>" + esc(a.target) + "</td>" +
+        "<td>" + esc(a.idempotency) + " / " + esc(a.reversibility) + " / " + esc(a.blast_radius) + "</td>" +
+        "<td>" + esc(a.deciding_guard || "—") + (a.deciding_reason ? ": " + esc(a.deciding_reason) : "") + "</td>" +
+        "<td>" + esc(a.status) + (a.approved ? " (approved by " + esc(a.approved_by) + ")" : "") + "</td></tr>"
+      ).join("") + "</tbody></table>" +
+      (plan.evidence_bundle && plan.evidence_bundle.length ? '<p class="note">Evidence bundle: ' + plan.evidence_bundle.map(b => esc(b.type + " — " + (b.note || ""))).join(" · ") + '</p>' : "")
+    ) : "";
+    $("historyBox").innerHTML =
+      '<h2 style="margin:16px 0 10px;font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;">Audit trail — decision history</h2>' +
+      '<table><thead><tr><th>Event</th><th>Actor</th><th>Time (UTC)</th><th>Note</th></tr></thead><tbody>' +
+      (inc.history || []).map(e =>
+        "<tr><td>" + esc(e.event_type) + "</td><td>" + esc(e.actor) + "</td><td>" + esc(e.timestamp) + "</td><td>" + esc(e.note) + "</td></tr>"
+      ).join("") + "</tbody></table>";
+  } catch (e) {
+    $("err").textContent = "Incident: " + e.message;
+  }
+}
+
+async function approveIncident() {
+  if (!currentIncident) return;
+  await fetch("/incidents/" + currentIncident.id + "/approvals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision: "approve", actor: "sre-demo" }) });
+  await loadIncident(false);
+}
+
+async function verifyIncident() {
+  if (!currentIncident) return;
+  const observations = [];
+  for (let i = 0; i < 300; i++) observations.push({ id: "REQ-" + String(i + 1).padStart(5, "0"), timestamp: i, route: "/v1/payments/charge", service: "payments-api", outcome: "success", attempt_number: 1, is_canary: false, mesh_rejected: false, latency_ms: 40 });
+  await fetch("/incidents/" + currentIncident.id + "/verification", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo", observations, source: "demo-simulated-post-action-window" }) });
+  await loadIncident(false);
+}
+
+async function closeIncident() {
+  if (!currentIncident) return;
+  await fetch("/incidents/" + currentIncident.id + "/closure", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo", note: "indicator back within objective" }) });
+  await loadIncident(false);
+}
+
+document.getElementById("runChainBtn").onclick = () => loadIncident(true);
 loadScenarios().then(render);
 </script>
 </body>

@@ -71,6 +71,64 @@ class ExclusionConfig:
 
 
 @dataclass(frozen=True)
+class LadderLevel:
+    """One rung of the R4 recovery ladder, with its safety
+    classification (idempotency, reversibility, blast radius)."""
+
+    level: str
+    label: str
+    idempotency: str = "idempotent"  # idempotent | non-idempotent | irreversible
+    reversibility: str = "reversible"  # reversible | irreversible
+    blast_radius: str = "route"  # request | pod | route | object | service | platform
+
+
+@dataclass(frozen=True)
+class SelfHealController:
+    """One GitOps controller in the platform's standing registry
+    (safety.self_heal_controllers). The gate fires only when a
+    controller from this registry is ACTIVE on the target object in
+    the incident's own context."""
+
+    name: str
+    path: str
+    self_heal: bool = True
+
+
+@dataclass(frozen=True)
+class SafetyConfig:
+    """R4 safety gate knobs, aligned with the official
+    starter/config/slo.example.yaml."""
+
+    human_change_hold_minutes: int = 30
+    emergency_pattern: str = "^EMERGENCY-"
+    self_heal_controllers: tuple[SelfHealController, ...] = ()
+
+
+@dataclass(frozen=True)
+class TimezoneConfig:
+    """Timestamps are stored in UTC and displayed in +06:00."""
+
+    store: str = "UTC"
+    display: str = "+06:00"
+
+
+@dataclass(frozen=True)
+class RemediationConfig:
+    """R4–R6 policy: the ladder the safety gate guards."""
+
+    sync_window_minutes: int = 5
+    autonomy_level: str = "L2"  # L0 observe | L1 suggest | L2 act with approval | L3 act within guardrails
+    max_failed_verifications: int = 2
+    ladder: tuple[LadderLevel, ...] = ()
+
+    def level(self, name: str) -> LadderLevel | None:
+        for item in self.ladder:
+            if item.level == name:
+                return item
+        return None
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     slo: SloConfig
     exclusions: ExclusionConfig = field(default_factory=ExclusionConfig)
@@ -78,3 +136,6 @@ class PlatformConfig:
     long_window_prior: str = "clean"
     long_window_note: str = ""
     page_rule: str = "long_and_short"
+    remediation: RemediationConfig = field(default_factory=RemediationConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+    timezone: TimezoneConfig = field(default_factory=TimezoneConfig)

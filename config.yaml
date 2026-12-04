@@ -64,3 +64,81 @@ long_window_assumption:
 page_decision:
   # Page only when a tier's long AND short windows both exceed its threshold.
   rule: "long_and_short"
+
+remediation:
+  # R4–R6: the recovery ladder and the safety gate (Section 6, Section 16
+  # FAQ "Can we auto-revert a bad configuration change?").
+  # Auto-revert ONLY when the change was NOT made by a human principal in
+  # the last `safety.human_change_hold_minutes`, does NOT match the
+  # declared emergency pattern, is NOT owned by a self-healing
+  # controller, and the action itself is idempotent and reversible.
+  # Otherwise the platform proposes and waits.
+  sync_window_minutes: 5
+  # Autonomy level (R15 vocabulary): L0 observe, L1 suggest, L2 act with
+  # approval, L3 act within guardrails. L2 here: gate-cleared actions may
+  # auto-execute; everything the gate holds still needs a human.
+  autonomy_level: "L2"
+  # A verification that does not recover the indicator returns the
+  # incident to PLANNING once; a second failed verification escalates —
+  # never loops (R6, Section 9).
+  max_failed_verifications: 2
+  # The ordered recovery ladder (R4). Each level carries its safety
+  # classification; the plan builder picks the levels that fit the
+  # attributed mechanism, least invasive first. An action's blast radius
+  # of "service" or wider is held for approval by the gate.
+  ladder:
+    - level: "retry"
+      label: "retry with backoff"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "request"
+    - level: "refresh"
+      label: "refresh"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "pod"
+    - level: "circuit_break"
+      label: "circuit-break"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "route"
+    - level: "fall_back"
+      label: "fall back"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "route"
+    - level: "roll_back"
+      label: "roll back"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "object"
+    - level: "quarantine"
+      label: "quarantine"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "service"
+    - level: "escalate"
+      label: "escalate to a human"
+      idempotency: "idempotent"
+      reversibility: "reversible"
+      blast_radius: "platform"
+
+safety:
+  # Aligned with starter/config/slo.example.yaml in the official repo.
+  # The safety gate (R4) reads these, never hard-coded values.
+  human_change_hold_minutes: 30
+  emergency_pattern: "^EMERGENCY-"
+  # The platform's standing registry of GitOps controllers. The gate
+  # fires when a controller in this registry is ACTIVE on the target
+  # object in the incident's own context (a fixture that carries no
+  # controller for the object does not trip the gate — scenario A proves
+  # it: same path, no active controller, no refusal).
+  self_heal_controllers:
+    - { name: argocd, path: infra/mesh, self_heal: true }
+
+timezone:
+  # History and audit timestamps are stored in UTC; fixture times and
+  # the display are Bangladesh Standard Time (+06:00).
+  store: UTC
+  display: "+06:00"
+

@@ -1,8 +1,9 @@
 # CHA-BAGAN OPS AI — agentic incident commander for Kolapata Pay
 
-**Phase 2 done: Judgement 2 (R2+R3)** — attribution + blast radius +
-severity, on top of R1's honest SLI + burn-rate ladder. Next: Judgement 3
-(R4–R6 recovery, approval, idempotent execution).
+**Phase 3 done: Judgement 3 (R4+R5+R6)** — recovery ladder + safety
+gate, idempotent execution + audit trail, lifecycle + closure.
+Part I (Sections 1–16 + Appendices A–D) is complete: R1–R6,
+scenarios A–H. Next: Part II (R7–R17).
 
 Team Tectonic · AI Builders Hackathon final, MU CSE Fest 2026, Sylhet.
 24-hour build; local execution. The problem statement is
@@ -19,7 +20,8 @@ A platform that decides, from raw telemetry:
 2. **Judgement 2** — is the failing service the broken thing? (R2+R3:
    `app/core/attribute.py` + `app/core/blast.py`)
 3. **Judgement 3** — can it be fixed automatically, or does a human own
-   the outcome? (next)
+   the outcome? (R4–R6: `app/core/remediate.py` +
+   `app/core/execute.py` + `app/core/incident.py`)
 
 ## Quick start
 
@@ -44,7 +46,30 @@ Or: `./run.sh` (creates the venv and installs deps on first run).
 | `GET /burn-rate?scenario=A` | error budget, burn per tier (long + short), page decision |
 | `GET /attribute?scenario=A` | R2: object + field + old/new value + change event, evidence links (metric + log + trace), ruled-out alternatives — or NEEDS_REVIEW with the reason |
 | `GET /blast-radius?scenario=A` | R3: affected services/routes, internal vs user-visible split, retry amplification, severity + reason |
-| `GET /` | demo UI — raw vs honest, attribution + severity, evidence, exclusions, budget, ladder |
+| `GET /services` | service directory (owner, edge-path membership) |
+| `GET /slo` | objective, window, exclusion rules, page threshold |
+| `GET /observations?scenario=A` | request observations, metric series, log lines, trace spans, config revisions |
+| `GET /revisions?scenario=A&path=...` | config revisions for a repository path, with author and message |
+| `GET /status` | platform status from the local store ONLY — readable while the monitored service is down |
+| `POST /incidents` | run the full chain for a scenario (Observe → Attribute → Decide → Remediate → Verify); one active incident per scenario |
+| `GET /incidents` | list incidents (?status, ?severity, ?scenario) |
+| `GET /incidents/{id}` | indicator, attribution, evidence, blast radius, plan, history |
+| `POST /incidents/{id}/attribution` | confirm a cause, or decline and request review |
+| `PATCH /incidents/{id}` | change severity with a reason, or move back to review |
+| `POST /incidents/{id}/plans` | create a new ladder plan (re-plan after a failed verification; tried actions are never re-proposed) |
+| `POST /incidents/{id}/approvals` | approve / reject / escalate a plan or a single action (alias: `/approve`) |
+| `POST /incidents/{id}/actions` | execute an approved action; idempotent on replay (alias: `/execute`) |
+| `POST /incidents/{id}/verification` | record a verified recovery, or return the incident to planning |
+| `POST /incidents/{id}/closure` | close with recovery + budget consumed; refuses without a verification |
+| `GET /history/{entity_id}` | decision history for an incident, plan or action |
+| `GET /` | demo UI — raw vs honest, attribution + severity, evidence, exclusions, budget, ladder, **plus the Judgement 3 panel: run the chain, plan + gate trace, approval, audit trail** |
+
+Errors use `{"error": CODE, "message", "detail"}`. The three 409s are
+distinguishable: `APPROVAL_REQUIRED` (approval not granted),
+`INVALID_TRANSITION` (wrong current status), `RECENT_HUMAN_CHANGE`
+(target changed by a human too recently) — plus
+`CLOSURE_REQUIRES_VERIFICATION` and `SELF_HEAL_CONFLICT`. A replay
+returns 200 with the original outcome.
 
 `/sli` and `/burn-rate` auto-load the scenario on first use.
 
@@ -99,24 +124,59 @@ reading if the team states which one it used.)
 0.07% / 0.7x story is scenario **B** (4,242 failing canary + 18 of
 25,758 stable). In A all 4,260 failures are stable traffic.
 
+## Remediation plans (verified from the fixtures)
+
+| Scenario | Plan (least → most invasive) | Gate outcome |
+|---|---|---|
+| A — pool collapsed | circuit-break (auto) → roll back (held) → escalate | rollback held: human-recency, change 10 min old (farhana.akter) |
+| B — canary failing | circuit-break (auto) → fall back to stable (auto) → escalate | auto — ci-bot is not a human principal; retry NOT offered (canary fails 100%, deterministic) |
+| C — mesh shedding | roll back (held) → escalate | rollback held: human-recency, change 25 min old (nadia.islam) |
+| D — retries amplified | circuit-break (auto) → roll back retry policy (auto) → escalate | auto — change 7+ h old; rollback is a MITIGATION, not the fix |
+| E — one pod crashed | refresh/restart pod (auto) → quarantine pod (held) → escalate | quarantine held: blast radius service |
+| F — human just changed it | circuit-break (held) → roll back (held) → escalate | NOTHING auto-executes: human-recency 22 min (tanvir.ahmed) + EMERGENCY-1142 pattern |
+| G — two controllers fight | circuit-break (refused) → roll back (refused) → escalate | REFUSED by self-heal: argocd reverts out-of-band changes in 30s → ESCALATED |
+| H — remediation failed | escalate only | prior rollback to 0 already failed (post-attempt error rate 100%); prior revision also broken → ESCALATED with evidence bundle |
+
+Full chain end-to-end: A runs to AWAITING_APPROVAL (breaker executed,
+rollback held), approve → rollback executes → verify with a clean
+post-action window → close → RESOLVED with budget consumed (4,260 of
+259,200). B and D run to VERIFYING with no human in the loop. G and H
+escalate on the first run and never loop — a second run returns the
+same escalated incident with no new executions. Closure without a
+recorded verification is refused (409) and the refusal is recorded.
+Timestamps are stored UTC, displayed +06:00.
+
+## Acceptance verification (official cases)
+
+`scripts/verify_acceptance.py` checks the platform against
+`pset_final/tests/acceptance/cases-part1.json` (corrected readings,
+Section 17) over the real HTTP API — counts, exclusions, burn
+rates, attribution object/field/values/change event, and the F/G/H
+behaviours. **65 checks, all PASS.**
+
 ## Layout (hexagonal)
 
 ```
 config.yaml            SLO, budget, ladder, exclusions — never hard-coded
 app/core/              domain: SLI, burn rate, attribution, blast radius,
-                       config model, ports. Pure stdlib. NO framework/
-                       DB/HTTP/LLM import (enforced by
-                       tests/test_architecture.py).
+                       remediation plan + safety gate, idempotent
+                       execution, lifecycle, config model, ports. Pure
+                       stdlib. NO framework/DB/HTTP/LLM import (enforced
+                       by tests/test_architecture.py).
 app/adapters/          config_loader (YAML), fixture_loader (JSON),
-                       sqlite_store (requests + SLI results)
+                       sqlite_store (requests + SLI results + incidents
+                       + history + action executions)
 app/api/               FastAPI — thin layer, no decision logic
 app/ui/                plain HTML/JS demo page (no build step)
 fixtures/              Official organizer fixtures A–H, corrected reading (see fixtures/README.md)
 scripts/make_fixtures.py   generator reference for the fixtures
+scripts/verify_acceptance.py  official cases-part1.json checks (65)
 tests/                 pytest — SLI, burn, attribution, blast, loader,
-                       API, architecture
+                       API, architecture, remediation, execution,
+                       lifecycle, Phase 3 API
 docs/ADR-001-*.md      why dual-window + exclusions
 docs/ADR-002-*.md      the severity formula (R3)
+docs/ADR-003-*.md      the safety gate, GitOps conflict, idempotency, closure (R4–R6)
 ```
 
 ## Fixtures
@@ -137,11 +197,17 @@ loader validates the columns and fails loudly on a malformed file.
 .venv/bin/pytest -v
 ```
 
-51 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
+100 tests: SLI per scenario (A–D), burn-rate math, tier boundaries,
 config-driven recomputation, idempotent reload, drop-in loader, API,
 attribution per scenario (A–H + three decline cases), blast radius +
 severity (incl. B-not-SEV-1, E-pod-named-SEV-2, D amplification 2.78x /
-1.08x, declined → UNATTRIBUTED), and the core-import architecture test.
+1.08x, declined → UNATTRIBUTED), remediation plans + safety gate per
+scenario (F propose-only, G refuse+escalate, H escalate-only, B/D
+auto, A/E/C held), idempotent execution + replay + the three
+distinguishable 409s, lifecycle transitions + closure rules, the
+full HTTP chain (A approve → execute → replay → verify → close →
+RESOLVED; G/H no-loop; B/D auto to VERIFYING), and the core-import
+architecture test.
 
 ## Config
 
@@ -152,8 +218,6 @@ and tier decisions recompute from the same stored data.
 
 ## What is NOT here yet (next steps)
 
-- **R4–R6 (Judgement 3):** recovery ladder, approval gate, idempotent
-  execution, audit trail, verify + close.
 - **Part II (R7–R17):** OTel Collector, 72h evaluator, Git Saga, agent
   loop R15/R16, two instances + load balancer.
 
