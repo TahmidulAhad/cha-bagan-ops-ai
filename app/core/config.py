@@ -232,6 +232,88 @@ class AlertsConfig:
 
 
 @dataclass(frozen=True)
+class ReasoningLlmConfig:
+    """The LLM adapter's connection details (R15). The API key is
+    NEVER here — it comes from the GEMINI_API_KEY environment
+    variable only, read by the adapter at call time."""
+
+    provider: str = "gemini"  # gemini (Google AI Studio, free tier)
+    model: str = "gemini-2.5-flash"
+    endpoint: str = "https://generativelanguage.googleapis.com/v1beta"
+    timeout_seconds: int = 30
+
+
+@dataclass(frozen=True)
+class ReasoningConfig:
+    """Which Reasoning adapter drives the agent (R15, Section 19):
+    rules (deterministic, always available), llm (Gemini via
+    Google AI Studio — needs GEMINI_API_KEY in the environment),
+    fault (replays fixtures/agentic/llm-faults.json, scenario R)."""
+
+    adapter: str = "rules"  # rules | llm | fault
+    llm: ReasoningLlmConfig = field(default_factory=ReasoningLlmConfig)
+
+
+@dataclass(frozen=True)
+class AutonomyConfig:
+    """Autonomy levels (R15, Section 20 + agent.example.yaml).
+    L0 observe, L1 suggest, L2 act with approval, L3 act within
+    guardrails. The kill switch drops every incident to L0."""
+
+    default: str = "L1"  # L0 | L1 | L2 | L3
+    per_action: dict = field(default_factory=dict)
+    kill_switch: bool = False
+
+
+@dataclass(frozen=True)
+class AgentBudgets:
+    """Per-incident budgets (R15/R16, agent.example.yaml). Any
+    breach stops the agent and escalates with the trajectory."""
+
+    max_agent_steps: int = 12
+    max_tool_calls: int = 30
+    max_tokens: int = 60000
+    max_wall_clock_seconds: int = 300
+    max_identical_plans: int = 2
+    max_actions_per_hour: int = 3  # whole platform
+
+
+@dataclass(frozen=True)
+class AgentApprovals:
+    """Approval timeout (R15): a timeout escalates, never
+    auto-approves."""
+
+    timeout_minutes: int = 10
+    on_timeout: str = "escalate"  # escalate (never auto-approve)
+
+
+@dataclass(frozen=True)
+class LbConfig:
+    """R17: the load balancer in front of the API instances —
+    mode 'nginx' (the real template, config/nginx.conf) or
+    'stand-in' (the stdlib reverse proxy, scripts/lb.py).
+    The mode is reported honestly wherever it is surfaced."""
+
+    mode: str = "stand-in"
+    listen: int = 8080
+    health_check_seconds: int = 5
+    max_fails: int = 2
+    fail_timeout_seconds: int = 10
+    upstreams: tuple[str, ...] = ("127.0.0.1:8001", "127.0.0.1:8002")
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """R15/R16: the bounded agent's reasoning, autonomy, budgets
+    and approval policy — all in configuration, enforced by code."""
+
+    reasoning: ReasoningConfig = field(default_factory=ReasoningConfig)
+    autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
+    budgets: AgentBudgets = field(default_factory=AgentBudgets)
+    approvals: AgentApprovals = field(default_factory=AgentApprovals)
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     slo: SloConfig
     exclusions: ExclusionConfig = field(default_factory=ExclusionConfig)
@@ -247,3 +329,5 @@ class PlatformConfig:
     verify: VerifyConfig = field(default_factory=VerifyConfig)
     own_slo: OwnSloConfig = field(default_factory=OwnSloConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    lb: LbConfig = field(default_factory=LbConfig)

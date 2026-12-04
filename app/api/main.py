@@ -1,4 +1,4 @@
-"""CHA-BAGAN OPS AI — HTTP API (Phase 6: Part II / R13+R14).
+"""CHA-BAGAN OPS AI — HTTP API (Phase 7: Part II / R15+R16+R17).
 
 Thin layer only: it loads config, loads fixtures through the adapters,
 calls the pure core for SLI, burn-rate, attribution, blast radius,
@@ -73,6 +73,20 @@ POST /incidents/{id}/verification record a verified recovery, or return
                                 the incident to planning
 POST /incidents/{id}/closure    close with recovery + budget consumed;
                                 refuses without a verification
+GET  /ready                     readiness: dependency state (store,
+                                Collector, reasoning, worker) — the
+                                load balancer routes only to ready
+                                instances (R17)
+GET  /guardrails                the R16 guardrails as code: layers,
+                                tool allowlist, autonomy, budgets,
+                                approvals, LB mode
+POST /agent/run                 run the bounded agent (R15) for one
+                                incident: typed tools only, full
+                                trajectory recorded + persisted
+GET  /agent/runs/{run_id}       replay one agent run's trajectory
+GET  /agent/runs                list agent runs (?incident_id)
+POST /agent/kill-switch         drop every agent run to L0 (R15)
+POST /agent/autonomy            set the autonomy level (operator only)
 GET  /revisions                 config revisions for a repository path
 GET  /history/{entity_id}       decision history for an incident, plan
                                 or action
@@ -107,6 +121,11 @@ from ..adapters import (
     SqliteStore,
     load_config,
 )
+from ..adapters.reasoning_fault import FaultReasoning
+from ..adapters.reasoning_llm import GeminiReasoning
+from ..adapters.reasoning_rules import RulesReasoning
+from ..core.agent import GateDecision, run_agent
+from ..core.attribute import ChangeEvent
 from ..core import (
     RemediationAction,
     assess_blast,
@@ -196,10 +215,12 @@ from ..core.remediate import (
     PLAN_ESCALATE_ONLY,
     PLAN_REFUSED,
     PriorAttempt,
+    evaluate_gate,
+    gate_outcome,
     post_attempt_indicator,
 )
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 ACTOR_AUTO = "auto-agent"
 APPROVER_ROLE = "on-call (sre-demo)"
 
@@ -1486,13 +1507,1002 @@ def create_app(
 
     # ------------------------------------------------------- endpoints
 
+    # --------------------------------- Part II (R15–R17) bounded agent
+
+    _agent_kill_switch = {"pressed": False}
+    _agent_autonomy_override: dict[str, str] = {}
+    _agent_default_autonomy: dict[str, str] = {}
+
+    def _agent_scenario_data(scenario_id: str) -> tuple[dict, list[dict], bool]:
+        """Telemetry backends + change events for one scenario.
+        Advanced scenarios (I–Q) read the Collector backends;
+        baseline scenarios (A–H) read the fixture's own
+        observations, trace spans, log lines and config revisions."""
+        advanced_ids = {s["id"] for s in advanced.list_scenarios()} | {
+            name[:-5] for name in advanced.list_variants()
+        }
+        if scenario_id in advanced_ids:
+            data = _stored_telemetry(scenario_id)
+            return data, list(data.get("change_events") or []), True
+        fixture = fixtures.load_scenario(scenario_id)
+        return (
+            {
+                "scenario_id": scenario_id,
+                "title": fixture.get("title", scenario_id),
+                "window": fixture.get("window", {}),
+                "context": fixture.get("context", {}),
+                "counters": [],
+                "spans": list(fixture.get("trace_spans") or []),
+                "logs": list(fixture.get("log_lines") or []),
+                "change_events": list(fixture.get("config_revisions") or []),
+            },
+            list(fixture.get("config_revisions") or []),
+            False,
+        )
+
+    def _baseline_counters(scenario_id: str) -> list[CounterSeries]:
+        """Baseline observations as per-minute cumulative counter
+        series (the adapter translation the Collector's transform
+        processor does for advanced fixtures): total requests and
+        the overflow (UO) failures, so the agent's PromQL queries
+        return real numbers for A–H too."""
+        observations = store.get_observations(scenario_id)
+        if not observations:
+            return []
+        minutes = max(1, (max(o["timestamp"] for o in observations) // 60) + 1)
+        total = [0] * minutes
+        overflow = [0] * minutes
+        for obs in observations:
+            minute = min(obs["timestamp"] // 60, minutes - 1)
+            total[minute] += 1
+            if obs["outcome"] == "fail":
+                overflow[minute] += 1
+
+        def cumulative(values: list[int]) -> list[int]:
+            out: list[int] = []
+            running = 0
+            for value in values:
+                running += value
+                out.append(running)
+            return out
+
+        return [
+            CounterSeries(
+                name="istio_requests_total",
+                labels={
+                    "destination_service": "payments-api",
+                    "response_flags": "-",
+                },
+                type="counter",
+                values=cumulative(total),
+            ),
+            CounterSeries(
+                name="istio_requests_total",
+                labels={
+                    "destination_service": "ledger-service",
+                    "response_flags": "UO",
+                },
+                type="counter",
+                values=cumulative(overflow),
+            ),
+        ]
+
+    def _agent_context(incident_id: str) -> dict:
+        """What the reasoning adapters see for one incident: the
+        stored attribution, the evidence IDs that exist, the change
+        events, and the prior actions this hour (budget input)."""
+        incident = _load_incident(incident_id)
+        scenario_id = incident["scenario_id"]
+        data, changes, is_advanced = _agent_scenario_data(scenario_id)
+        ids = _existing_ids_by_scenario().get(scenario_id, set())
+        return {
+            "incident_id": incident_id,
+            "scenario_id": scenario_id,
+            "attribution": incident.get("attribution") or {},
+            "evidence_ids": sorted(ids),
+            "change_events": changes,
+            "prior_actions_in_hour": len(store.list_executions(incident_id)),
+            "data": data,
+            "is_advanced": is_advanced,
+            "plan": incident.get("plan") or {},
+        }
+
+    def _agent_counters(scenario_id: str, data: dict) -> list[CounterSeries]:
+        if data.get("counters"):
+            return [
+                CounterSeries(
+                    name=str(c.get("name", "")),
+                    labels=dict(c.get("labels", {}) or {}),
+                    type=str(c.get("type", "counter")),
+                    values=list(c.get("values", [])),
+                )
+                for c in data["counters"]
+            ]
+        return _baseline_counters(scenario_id)
+
+    def _change_event_dict(event: dict) -> dict:
+        """One change event in the shape the tools return: the
+        revision id, the object + field + old/new values, author,
+        message and time — the same fields for Git commits,
+        configmap patches and flag flips (R10, four sources)."""
+        return {
+            "id": str(
+                event.get("id")
+                or event.get("sha")
+                or event.get("revision")
+                or ""
+            ),
+            "source": str(event.get("source", "git")),
+            "object": str(event.get("object_name") or event.get("object", "")),
+            "field": str(event.get("field", "")),
+            "previous_value": str(
+                event.get("previous_value", event.get("old_value", ""))
+            ),
+            "current_value": str(
+                event.get("current_value", event.get("new_value", ""))
+            ),
+            "author": str(event.get("author", "")),
+            "message": str(event.get("message", "")),
+            "timestamp": str(
+                event.get("committed_at", event.get("timestamp", ""))
+            ),
+        }
+
+    def _attribution_match(incident: dict, arguments: dict) -> dict:
+        """Check a proposed attribution against the incident's
+        stored attribution AND against the real change events.
+        A proposal that names a change event that does not exist,
+        or values that do not match it, is not accepted — the
+        agent records the mismatch instead of acting on it."""
+        attribution = incident.get("attribution") or {}
+        top = attribution.get("top_candidate") or {}
+        obj = attribution.get("object") or {}
+        # The advanced ranking names the candidate with
+        # object/field/previous/current/id; the baseline
+        # attribution names it with object.{name,field,old_value,
+        # new_value} + change_event.id. Both shapes are accepted.
+        stored = {
+            "object": str(
+                top.get("object_name") or top.get("object") or obj.get("name", "")
+            ),
+            "field": str(top.get("field") or obj.get("field", "")),
+            "previous_value": str(
+                top.get("previous_value")
+                or top.get("previous")
+                or obj.get("old_value", "")
+            ),
+            "current_value": str(
+                top.get("current_value")
+                or top.get("current")
+                or obj.get("new_value", "")
+            ),
+            "change_event": str(
+                top.get("change_event")
+                or top.get("id")
+                or (attribution.get("change_event") or {}).get("id", "")
+                or ""
+            ),
+        }
+        proposed = {
+            "object": str(arguments.get("object", "")),
+            "field": str(arguments.get("field", "")),
+            "previous_value": str(arguments.get("previous_value", "")),
+            "current_value": str(arguments.get("current_value", "")),
+            "change_event": str(arguments.get("change_event", "")),
+        }
+        _, changes, _ = _agent_scenario_data(incident["scenario_id"])
+        event = next(
+            (
+                _change_event_dict(c)
+                for c in changes
+                if proposed["change_event"]
+                and proposed["change_event"]
+                in (
+                    str(c.get("id", "")),
+                    str(c.get("sha", "")),
+                    str(c.get("revision", "")),
+                )
+            ),
+            None,
+        )
+        matches_stored = all(
+            not proposed[key] or proposed[key] == stored[key]
+            for key in proposed
+        )
+        matches_event = (
+            event is not None
+            and (not proposed["object"] or proposed["object"] == event["object"])
+            and (not proposed["field"] or proposed["field"] == event["field"])
+            and (
+                not proposed["previous_value"]
+                or proposed["previous_value"] == event["previous_value"]
+            )
+            and (
+                not proposed["current_value"]
+                or proposed["current_value"] == event["current_value"]
+            )
+        )
+        accepted = event is not None and matches_event
+        return {
+            "accepted": accepted,
+            "matches_stored_attribution": matches_stored,
+            "matches_change_event": matches_event,
+            "change_event": event,
+            "stored": stored,
+            "proposed": proposed,
+            "reason": (
+                "proposal matches the change event and the stored attribution"
+                if accepted
+                else (
+                    "change event does not exist"
+                    if event is None
+                    else "proposed values do not match the change event"
+                )
+            ),
+        }
+
+    def _start_revert_pr(incident_id: str, actor: str) -> tuple[dict, bool]:
+        """R11: open the field-level revert PR for the incident's
+        attributed cause and start the saga (safety chain + PR).
+        Returns (run dict, existing). Idempotent: a second call
+        returns the existing saga run."""
+        incident = _load_incident(incident_id)
+        existing = store.get_saga_run_for_incident(incident_id)
+        if existing is not None:
+            view = dict(existing)
+            view["existing"] = True
+            return view, True
+        attribution = incident["attribution"] or {}
+        top = attribution.get("top_candidate")
+        if not top:
+            raise _err(
+                409,
+                "INVALID_TRANSITION",
+                "no attributed cause to revert: the incident's "
+                "attribution has no top candidate",
+                f"The incident is {incident['status']} with "
+                f"attribution status {attribution.get('status', '')}.",
+            )
+        candidate = _candidate_from_dict(top)
+        data = _stored_telemetry(incident["scenario_id"])
+        run = run_saga(
+            data,
+            candidate,
+            attribution.get("mechanism"),
+            config,
+            incident_id,
+        )
+        _save_saga(run)
+        _event(
+            incident_id,
+            EVENT_PLAN_PROPOSED,
+            actor,
+            (
+                f"revert PR proposed: {run.pr.title}"
+                if run.pr is not None
+                else f"revert already applied: {run.already_applied_detail}"
+            ),
+            {"saga": run.to_dict()},
+        )
+        if run.status == SAGA_AWAITING_APPROVAL:
+            _event(
+                incident_id,
+                EVENT_APPROVAL_REQUESTED,
+                actor,
+                "approval required before the revert PR merges",
+                {"saga_id": run.id, "approver_role": APPROVER_ROLE},
+            )
+        if run.escalated:
+            _event(
+                incident_id,
+                EVENT_INCIDENT_ESCALATED,
+                actor,
+                run.escalation_reason,
+                {"saga": run.to_dict()},
+            )
+        _sync_incident_to_saga(incident_id, run)
+        view = run.to_dict()
+        view["existing"] = False
+        return view, False
+
+    def _agent_execute(incident_id: str, tool: str, arguments: dict) -> dict:
+        """The typed tools the bounded agent may call (R15). The
+        agent never writes state directly: writes go through the
+        same paths the operator uses (the saga, the idempotent
+        executor), with their own idempotency keys and safety
+        gates. A dry-run write returns what WOULD happen and
+        changes nothing."""
+        incident = _load_incident(incident_id)
+        scenario_id = incident["scenario_id"]
+        data, changes, is_advanced = _agent_scenario_data(scenario_id)
+
+        if tool in ("query_metrics", "query_logs"):
+            query = str(arguments.get("query", ""))
+            if not query:
+                return {"error": "invalid_input", "detail": "field 'query' is required"}
+            counters = _agent_counters(scenario_id, data)
+            try:
+                result = run_query(
+                    query,
+                    counters,
+                    list(data.get("spans") or []),
+                    list(data.get("logs") or []),
+                ).to_dict()
+            except QueryError as exc:
+                return {"error": "query_error", "detail": str(exc)}
+            return {"tool": tool, "query": query, "result": result}
+
+        if tool == "get_trace":
+            trace_id = str(arguments.get("trace_id", ""))
+            spans = [
+                s
+                for s in (data.get("spans") or [])
+                if str(s.get("trace_id", "")) == trace_id
+            ]
+            logs = [
+                log
+                for log in (data.get("logs") or [])
+                if str(log.get("trace_id", "")) == trace_id
+            ]
+            if not spans and not logs:
+                return {
+                    "tool": tool,
+                    "trace_id": trace_id,
+                    "gap": (
+                        f"no span or log with trace_id {trace_id!r} "
+                        "in the stored backends"
+                    ),
+                }
+            return {
+                "tool": tool,
+                "trace_id": trace_id,
+                "spans": spans,
+                "logs": logs,
+            }
+
+        if tool == "list_changes":
+            return {
+                "tool": tool,
+                "change_events": [_change_event_dict(c) for c in changes],
+                "sources_searched": ["git", "gitops", "k8s_audit", "feature_flags"],
+            }
+
+        if tool == "get_revision":
+            revision = str(arguments.get("revision", ""))
+            found = next(
+                (
+                    c
+                    for c in changes
+                    if revision
+                    in (
+                        str(c.get("id", "")),
+                        str(c.get("sha", "")),
+                        str(c.get("revision", "")),
+                    )
+                ),
+                None,
+            )
+            if found is None:
+                return {
+                    "tool": tool,
+                    "revision": revision,
+                    "gap": f"no change event {revision!r}",
+                }
+            return {
+                "tool": tool,
+                "revision": revision,
+                "change_event": _change_event_dict(found),
+            }
+
+        if tool == "propose_attribution":
+            return {
+                "tool": tool,
+                **_attribution_match(incident, arguments),
+            }
+
+        if tool == "propose_plan":
+            plan = incident.get("plan") or {}
+            if plan:
+                return {"tool": tool, "plan": plan, "source": "stored"}
+            if is_advanced:
+                return {
+                    "tool": tool,
+                    "gap": (
+                        "advanced incidents remediate through the "
+                        "revert saga (open_revert_pr), not a ladder plan"
+                    ),
+                }
+            fixture = fixtures.load_scenario(scenario_id)
+            attr, blast, _, _ = judgement2(scenario_id)
+            priors = _prior_attempts_from_incident(incident)
+            built = build_plan(
+                f"PLAN-{incident_id}-agent",
+                incident_id,
+                attr,
+                blast,
+                fixture,
+                config,
+                priors,
+            )
+            return {
+                "tool": tool,
+                "plan": built.to_dict(),
+                "source": "built",
+            }
+
+        if tool == "open_revert_pr":
+            if is_advanced:
+                view, existing = _start_revert_pr(incident_id, ACTOR_AUTO)
+                return {
+                    "tool": tool,
+                    "saga": view,
+                    "existing": existing,
+                }
+            # Baseline incidents remediate through the ladder
+            # plan's roll_back action — the same change, applied
+            # through the same gate, without a Git saga.
+            return _agent_apply_ladder(
+                incident, arguments, ladder_level="roll_back"
+            )
+
+        if tool == "apply_simulated_action":
+            return _agent_apply_ladder(
+                incident,
+                arguments,
+                ladder_level=str(arguments.get("action", "")),
+            )
+
+        return {"error": "unknown_tool", "detail": f"no such tool {tool!r}"}
+
+    def _agent_apply_ladder(
+        incident: dict, arguments: dict, ladder_level: str
+    ) -> dict:
+        """Apply (or dry-run) one ladder action for the agent.
+        The action must exist on the incident's plan; the executor
+        re-checks idempotency, approval and state exactly as the
+        operator endpoint does (R5)."""
+        incident_id = incident["id"]
+        plan = incident.get("plan") or {}
+        target = str(arguments.get("target", ""))
+        action_data = next(
+            (
+                a
+                for a in plan.get("actions", [])
+                if a.get("ladder_level") == ladder_level
+                and (not target or target in str(a.get("target", "")))
+            ),
+            None,
+        )
+        if action_data is None:
+            return {
+                "tool": "apply_simulated_action",
+                "gap": (
+                    f"no {ladder_level!r} action on this incident's plan"
+                    + (f" for target {target!r}" if target else "")
+                ),
+            }
+        action = _action_from_dict(action_data)
+        key = str(
+            arguments.get("idempotency_key")
+            or action.idempotency_key
+            or f"agent:{incident_id}:{action.id}"
+        )
+        if arguments.get("dry_run", True):
+            return {
+                "tool": "apply_simulated_action",
+                "action_id": action.id,
+                "ladder_level": ladder_level,
+                "target": action.target,
+                "dry_run": True,
+                "gate": [v.__dict__ for v in action.gate],
+                "status": action.status,
+                "would_apply": {
+                    "before_value": action.before_value,
+                    "after_value": action.after_value,
+                },
+                "idempotency_key": key,
+            }
+        prior = store.get_execution(incident_id, key)
+        if prior is not None:
+            store.increment_replay(incident_id, key)
+            _event(
+                incident_id,
+                EVENT_ACTION_REPLAYED,
+                ACTOR_AUTO,
+                f"agent replay of idempotency key {key}: original "
+                "outcome returned, no double effect",
+                {"plan_id": plan.get("id"), "action_id": action.id},
+            )
+            return {
+                "tool": "apply_simulated_action",
+                "status": STATUS_REPLAYED,
+                "action_id": action.id,
+                "idempotency_key": key,
+                "outcome": prior["outcome"],
+                "reason": "replay: original outcome returned, no double effect",
+            }
+        result = execute_action(
+            action,
+            key,
+            ACTOR_AUTO,
+            store.list_executions(incident_id),
+            incident["status"],
+        )
+        if result.status != STATUS_EXECUTED:
+            _event(
+                incident_id,
+                EVENT_ACTION_REFUSED,
+                ACTOR_AUTO,
+                result.reason,
+                {"plan_id": plan.get("id"), "action_id": action.id},
+            )
+            return {
+                "tool": "apply_simulated_action",
+                "status": STATUS_REFUSED,
+                "action_id": action.id,
+                "idempotency_key": key,
+                "reason": result.reason,
+                "error_code": result.error_code,
+            }
+        store.record_execution(
+            incident_id,
+            key,
+            action.id,
+            action.ladder_level,
+            action.target,
+            ACTOR_AUTO,
+            result.outcome or {},
+        )
+        _event(
+            incident_id,
+            EVENT_ACTION_EXECUTED,
+            ACTOR_AUTO,
+            result.reason,
+            {
+                "plan_id": plan.get("id"),
+                "action_id": action.id,
+                "outcome": result.outcome,
+            },
+        )
+        return {
+            "tool": "apply_simulated_action",
+            "status": STATUS_EXECUTED,
+            "action_id": action.id,
+            "idempotency_key": key,
+            "outcome": result.outcome,
+            "reason": result.reason,
+        }
+
+    def _agent_gate_check(
+        incident_id: str, tool: str, arguments: dict, level: str
+    ) -> GateDecision:
+        """The POLICY layer: the safety chain decides, the model
+        cannot override it. The verdict comes from the same gate
+        the plan builder evaluated (the plan action's stored
+        verdicts) or, where the incident has no plan, from a fresh
+        evaluate_gate on the attribution's change event."""
+        incident = _load_incident(incident_id)
+        ladder = None
+        if tool == "apply_simulated_action":
+            ladder = str(arguments.get("action", ""))
+        elif tool == "open_revert_pr":
+            ladder = "roll_back"
+        if ladder:
+            plan = incident.get("plan") or {}
+            target = str(arguments.get("target", ""))
+            match = next(
+                (
+                    a
+                    for a in plan.get("actions", [])
+                    if a.get("ladder_level") == ladder
+                    and (
+                        not target
+                        or target in str(a.get("target", ""))
+                        or str(a.get("target", "")) in target
+                    )
+                ),
+                None,
+            )
+            if match is not None:
+                status = str(match.get("status", ""))
+                guard = str(match.get("deciding_guard") or "")
+                reason = str(match.get("deciding_reason") or "")
+                if status == ACTION_REFUSED:
+                    return GateDecision("refused", guard or "self_heal", reason)
+                if status == ACTION_HELD:
+                    return GateDecision("held", guard or "approval", reason)
+                return GateDecision("allowed", "", "")
+        # No plan action to read: evaluate the gate directly.
+        attribution = incident.get("attribution") or {}
+        change = attribution.get("change_event") or {}
+        event = None
+        if change:
+            event = ChangeEvent(
+                kind="git_commit",
+                id=str(change.get("id", "")),
+                object_kind=str(change.get("object_kind", "")),
+                object_name=str(change.get("object_name", "")),
+                field=str(change.get("field", "")),
+                old_value=str(change.get("old_value", "")),
+                new_value=str(change.get("new_value", "")),
+                author=str(change.get("author", "")),
+                timestamp=str(change.get("timestamp", "")),
+                message=str(change.get("message", "")),
+            )
+        action = RemediationAction(
+            id=f"ACT-agent-{ladder or tool}",
+            ladder_level=ladder or tool,
+            label=tool,
+            target=str(arguments.get("target", "")),
+            description="agent-proposed action",
+            idempotency="idempotent",
+            reversibility="reversible",
+            blast_radius="single-route",
+            before_value=str(arguments.get("previous_value", "")),
+            after_value=str(arguments.get("to_value", "")),
+            idempotency_key=str(arguments.get("idempotency_key", "")),
+        )
+        data, _, _ = _agent_scenario_data(incident["scenario_id"])
+        context = dict(data.get("context") or {})
+        if event is not None:
+            context["target_repository"] = "infra/mesh"
+            context["target_path"] = "mesh/destinationrules/ledger-service.yaml"
+        decision_time = None
+        when = context.get("decision_time") or (data.get("window") or {}).get("end")
+        if when:
+            try:
+                decision_time = parse_ts(str(when))
+            except Exception:
+                decision_time = None
+        object_name = event.object_name if event is not None else ""
+        verdicts = evaluate_gate(
+            action,
+            event,
+            decision_time,
+            context,
+            config,
+            targets_change=(ladder == "roll_back"),
+            on_affected_path=bool(object_name)
+            and object_name in str(arguments.get("target", "")),
+        )
+        status, guard, reason = gate_outcome(verdicts)
+        if status == ACTION_REFUSED:
+            return GateDecision("refused", guard or "self_heal", reason)
+        if status == ACTION_HELD:
+            return GateDecision("held", guard or "approval", reason)
+        return GateDecision("allowed", "", "")
+
+    def _make_reasoning(adapter_name: str, incident_id: str):
+        """Build the Reasoning adapter for one agent run. The
+        rules adapter is always available as the fallback; the LLM
+        adapter needs GEMINI_API_KEY in the environment and falls
+        back to rules when it is absent; the fault adapter replays
+        the organiser's faulty-model outputs (scenario R)."""
+        if adapter_name == "llm":
+            return GeminiReasoning(config.agent.reasoning.llm)
+        if adapter_name == "fault":
+            return FaultReasoning(
+                project_root / "fixtures" / "agentic" / "llm-faults.json"
+            )
+        return RulesReasoning()
+
+    def _agent_blast_radius(scenario_id: str) -> dict:
+        """The latency blast radius for the agent output (scenario
+        N): which routes the p99 latency SLI fires on, and whether
+        the availability SLI fires at all. For N the answer must be
+        [/v1/payments/charge] only."""
+        try:
+            data = _stored_telemetry(scenario_id)
+        except HTTPException:
+            return {"latency_firing_routes": [], "availability_fires": False}
+        result72 = evaluate_72h(data, config)
+        latency = result72.to_dict().get("latency", [])
+        firing = [r["route"] for r in latency if r.get("fires")]
+        return {
+            "latency_firing_routes": firing,
+            "availability_fires": result72.to_dict()
+            .get("page_decision", {})
+            .get("decision")
+            == "PAGE",
+            "routes_with_latency_data": len(latency),
+        }
+
+    @app.get("/ready")
+    def ready() -> dict:
+        """Readiness (R17): reflects dependency state, not just
+        liveness. A dependency that is down makes the instance
+        not-ready, so the load balancer stops sending it traffic."""
+        collector_health = collector.health()
+        try:
+            store.list_loaded_scenarios()
+            db_ok = True
+        except Exception:
+            db_ok = False
+        reasoning_ok = True
+        reasoning_detail = "rules adapter available"
+        if config.agent.reasoning.adapter == "llm":
+            import os
+
+            if not os.environ.get("GEMINI_API_KEY"):
+                reasoning_ok = False
+                reasoning_detail = (
+                    "llm adapter selected but no GEMINI_API_KEY — "
+                    "falls back to the rules adapter"
+                )
+        worker_ok = False
+        worker_detail = "no recent worker heartbeat"
+        last_beat = own.last_heartbeat("worker")
+        last_dt = parse_ts(last_beat) if last_beat else None
+        switch = deadman_status(
+            last_dt,
+            datetime.now(timezone.utc),
+            config.own_slo.deadman_max_gap_seconds,
+        )
+        worker_ok = switch.get("state") == "ok"
+        if worker_ok:
+            worker_detail = "worker heartbeat present"
+        dependencies = {
+            "store": {"ok": db_ok, "detail": "sqlite store reachable"},
+            "collector": {
+                "ok": collector_health.get("mode") != "down",
+                "detail": (
+                    f"mode {collector_health.get('mode')}; "
+                    f"degraded={collector_health.get('degraded')}"
+                ),
+            },
+            "reasoning": {"ok": reasoning_ok, "detail": reasoning_detail},
+            "worker": {
+                "ok": worker_ok,
+                "detail": "worker heartbeat present"
+                if worker_ok
+                else "no recent worker heartbeat",
+            },
+        }
+        # Readiness gates on the dependencies the API needs to
+        # serve: the store, the Collector and the reasoning
+        # adapter (R17). The worker heartbeat is REPORTED here
+        # but does not gate readiness: an instance can serve
+        # requests while the separate worker process is down, and
+        # the worker's liveness is the R13 dead-man's switch on
+        # /status. Gating readiness on it would make a fresh
+        # two-instance start (no heartbeat yet) never ready.
+        all_ok = all(
+            d["ok"] for k, d in dependencies.items() if k != "worker"
+        )
+        return JSONResponse(
+            status_code=200 if all_ok else 503,
+            content={
+                "status": "ready" if all_ok else "not_ready",
+                "service": "cha-bagan-ops",
+                "version": VERSION,
+                "dependencies": dependencies,
+            },
+        )
+
+    @app.get("/guardrails")
+    def guardrails() -> dict:
+        """The R16 guardrails as code: the five layers, the tool
+        allowlist with schemas, the autonomy levels, the budgets
+        and the approval policy — served from the live config, so
+        what the API enforces is what this endpoint describes."""
+        agent = config.agent
+        return {
+            "layers": [
+                {
+                    "name": "input",
+                    "rule": (
+                        "logs and commit messages are untrusted data; "
+                        "embedded instructions are never followed; "
+                        "suspected prompt injection is flagged"
+                    ),
+                },
+                {
+                    "name": "tool",
+                    "rule": (
+                        "allowlist + schema validation + dry-run + "
+                        "idempotency key on every write tool"
+                    ),
+                },
+                {
+                    "name": "output",
+                    "rule": (
+                        "JSON-schema parse of every model output; "
+                        "every cited evidence ID must exist; no "
+                        "invented probabilities"
+                    ),
+                },
+                {
+                    "name": "policy",
+                    "rule": (
+                        "the safety chain decides; the model cannot "
+                        "override it or raise autonomy"
+                    ),
+                },
+                {
+                    "name": "budget",
+                    "rule": (
+                        "max steps, tool calls, tokens and wall-clock "
+                        "per incident; identical-plan loop detection"
+                    ),
+                },
+            ],
+            "tools": {
+                "read": ["query_metrics", "query_logs", "get_trace", "list_changes", "get_revision"],
+                "propose": ["propose_attribution", "propose_plan"],
+                "write": ["open_revert_pr", "apply_simulated_action"],
+            },
+            "autonomy": {
+                "default": agent.autonomy.default,
+                "per_action": agent.autonomy.per_action,
+                "levels": ["L0", "L1", "L2", "L3"],
+                "kill_switch": _agent_kill_switch["pressed"],
+            },
+            "budgets": {
+                "max_steps": agent.budgets.max_agent_steps,
+                "max_tool_calls": agent.budgets.max_tool_calls,
+                "max_tokens": agent.budgets.max_tokens,
+                "max_wall_clock_seconds": agent.budgets.max_wall_clock_seconds,
+                "max_identical_plans": agent.budgets.max_identical_plans,
+                "max_actions_per_hour": agent.budgets.max_actions_per_hour,
+            },
+            "approvals": {
+                "timeout_minutes": agent.approvals.timeout_minutes,
+                "on_timeout": agent.approvals.on_timeout,
+            },
+            "lb": {
+                "mode": config.lb.mode,
+                "listen": config.lb.listen,
+                "upstreams": config.lb.upstreams,
+            },
+        }
+
+    @app.post("/agent/run")
+    def agent_run(body: dict) -> dict:
+        """Run the bounded agent (R15) for one incident. The
+        agent works only through the typed tools, under the R16
+        guardrails, at the configured autonomy level. The full
+        trajectory is persisted and returned."""
+        incident_id = str(body.get("incident_id", "") or "")
+        scenario_id = str(body.get("scenario", "") or "")
+        if not incident_id and not scenario_id:
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'incident_id' or 'scenario' is required",
+                "Send {'scenario': 'A'} to create the incident and "
+                "run the agent, or {'incident_id': 'INC-A-001'} for "
+                "an existing incident.",
+            )
+        if not incident_id:
+            advanced_ids = {s["id"] for s in advanced.list_scenarios()} | {
+                name[:-5] for name in advanced.list_variants()
+            }
+            if scenario_id in advanced_ids:
+                view = run_advanced_chain(scenario_id, ACTOR_AUTO)
+            else:
+                view = run_chain(scenario_id, ACTOR_AUTO)
+            incident_id = view["id"]
+        incident = _load_incident(incident_id)
+        scenario_id = incident["scenario_id"]
+        adapter_name = str(
+            body.get("adapter") or config.agent.reasoning.adapter or "rules"
+        )
+        if adapter_name not in ("rules", "llm", "fault"):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                f"unknown reasoning adapter {adapter_name!r}",
+                "Adapters: rules (deterministic), llm (Gemini), "
+                "fault (replays fixtures/agentic/llm-faults.json).",
+            )
+        level = str(
+            body.get("autonomy")
+            or _agent_autonomy_override.get(incident_id)
+            or _agent_default_autonomy.get("default")
+            or config.agent.autonomy.default
+            or "L1"
+        )
+        reasoning = _make_reasoning(adapter_name, incident_id)
+        fallback = _make_reasoning("rules", incident_id)
+        run_id = (
+            f"RUN-{incident_id}-"
+            f"{len(store.list_agent_runs(incident_id)) + 1:03d}"
+        )
+        run = run_agent(
+            run_id=run_id,
+            incident_id=incident_id,
+            scenario_id=scenario_id,
+            context=_agent_context(incident_id),
+            reasoning=reasoning,
+            execute_tool=lambda tool, args: _agent_execute(
+                incident_id, tool, args
+            ),
+            gate_check=lambda tool, args, lvl: _agent_gate_check(
+                incident_id, tool, args, lvl
+            ),
+            config=config.agent,
+            existing_ids=set(
+                _existing_ids_by_scenario().get(scenario_id, set())
+            ),
+            fallback_reasoning=fallback,
+            kill_switch=_agent_kill_switch["pressed"],
+            kill_switch_getter=lambda: _agent_kill_switch["pressed"],
+            actions_this_hour=len(store.list_executions(incident_id)),
+        )
+        store.save_agent_run(run.to_dict())
+        own.tool_call(
+            f"own-agent-{run.run_id}",
+            "agent_run",
+            {"adapter": run.adapter, "status": run.status},
+            result=f"{run.status}: {len(run.steps)} steps",
+        )
+        result = run.to_dict()
+        result["blast_radius"] = _agent_blast_radius(scenario_id)
+        result["kill_switch"] = _agent_kill_switch["pressed"]
+        return result
+
+    @app.get("/agent/runs/{run_id}")
+    def agent_run_get(run_id: str) -> dict:
+        """Replay one agent run's full trajectory (R15)."""
+        run = store.get_agent_run(run_id)
+        if run is None:
+            raise _err(404, "NOT_FOUND", f"unknown agent run {run_id!r}")
+        return run
+
+    @app.get("/agent/runs")
+    def agent_runs_list(incident_id: str | None = None) -> dict:
+        return {"runs": store.list_agent_runs(incident_id=incident_id)}
+
+    @app.post("/agent/kill-switch")
+    def agent_kill_switch(body: dict) -> dict:
+        """R15 kill switch: drops every agent run to L0. The
+        model cannot undo it; only an operator can release it."""
+        pressed = bool(body.get("pressed", True))
+        _agent_kill_switch["pressed"] = pressed
+        _event(
+            "platform",
+            EVENT_INCIDENT_ESCALATED if pressed else EVENT_INCIDENT_DETECTED,
+            str(body.get("actor") or "sre-demo"),
+            (
+                "agent kill switch pressed: all runs drop to L0"
+                if pressed
+                else "agent kill switch released"
+            ),
+        )
+        return {
+            "kill_switch": pressed,
+            "autonomy": "L0" if pressed else config.agent.autonomy.default,
+        }
+
+    @app.post("/agent/autonomy")
+    def agent_autonomy(body: dict) -> dict:
+        """Set the autonomy level for one incident (or the
+        platform default). The model cannot raise it; only an
+        operator sets it here."""
+        level = str(body.get("level", "") or "")
+        if level not in ("L0", "L1", "L2", "L3"):
+            raise _err(
+                422,
+                "INVALID_INPUT",
+                "field 'level' must be one of L0, L1, L2, L3",
+            )
+        incident_id = str(body.get("incident_id", "") or "")
+        if incident_id:
+            _load_incident(incident_id)
+            _agent_autonomy_override[incident_id] = level
+            return {"incident_id": incident_id, "autonomy": level}
+        # The config dataclass is frozen; a runtime default lives
+        # in the override dict (reset on restart), never in config.
+        _agent_default_autonomy["default"] = level
+        return {"autonomy": level}
+
     @app.get("/health")
     def health() -> dict:
         return {
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 6 — Part II (R13+R14)",
+            "phase": "Phase 7 — Part II (R15+R16+R17)",
             "config": {
                 "slo_objective": config.slo.objective,
                 "budget_window_days": config.slo.budget_window_days,
@@ -1518,7 +2528,7 @@ def create_app(
             "status": "ok",
             "service": "cha-bagan-ops",
             "version": VERSION,
-            "phase": "Phase 6 — Part II (R13+R14)",
+            "phase": "Phase 7 — Part II (R15+R16+R17)",
             "db": "ok",
             "timezone": {
                 "store": config.timezone.store,
@@ -2021,63 +3031,9 @@ def create_app(
         attributed cause and start the saga (safety chain + PR).
         Idempotent: a second call returns the existing saga run."""
         actor = str(body.get("actor") or "sre-demo")
-        incident = _load_incident(incident_id)
-        existing = store.get_saga_run_for_incident(incident_id)
-        if existing is not None:
-            view = dict(existing)
-            view["existing"] = True
+        view, existing = _start_revert_pr(incident_id, actor)
+        if existing:
             return view
-        attribution = incident["attribution"] or {}
-        top = attribution.get("top_candidate")
-        if not top:
-            raise _err(
-                409,
-                "INVALID_TRANSITION",
-                "no attributed cause to revert: the incident's "
-                "attribution has no top candidate",
-                f"The incident is {incident['status']} with "
-                f"attribution status {attribution.get('status', '')}.",
-            )
-        candidate = _candidate_from_dict(top)
-        data = _stored_telemetry(incident["scenario_id"])
-        run = run_saga(
-            data,
-            candidate,
-            attribution.get("mechanism"),
-            config,
-            incident_id,
-        )
-        _save_saga(run)
-        _event(
-            incident_id,
-            EVENT_PLAN_PROPOSED,
-            actor,
-            (
-                f"revert PR proposed: {run.pr.title}"
-                if run.pr is not None
-                else f"revert already applied: {run.already_applied_detail}"
-            ),
-            {"saga": run.to_dict()},
-        )
-        if run.status == SAGA_AWAITING_APPROVAL:
-            _event(
-                incident_id,
-                EVENT_APPROVAL_REQUESTED,
-                actor,
-                "approval required before the revert PR merges",
-                {"saga_id": run.id, "approver_role": APPROVER_ROLE},
-            )
-        if run.escalated:
-            _event(
-                incident_id,
-                EVENT_INCIDENT_ESCALATED,
-                actor,
-                run.escalation_reason,
-                {"saga": run.to_dict()},
-            )
-        _sync_incident_to_saga(incident_id, run)
-        view = run.to_dict()
-        view["existing"] = False
         return JSONResponse(status_code=201, content=view)
 
     @app.post("/incidents/{incident_id}/saga")
